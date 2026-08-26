@@ -1,0 +1,21 @@
+# Unreal Engine
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+Build/
+
+# IDE
+.idea/
+.vs/
+*.suo
+*.user
+*.sln
+
+# Packaging
+*.apk
+*.ipa
+
+# OS
+.DS_Store
+Thumbs.db
