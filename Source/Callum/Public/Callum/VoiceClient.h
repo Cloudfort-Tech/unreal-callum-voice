@@ -289,6 +289,77 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Voice")
 	void Dispose();
 
+	// ── transport selection (UDP / WebSocket) ─────────────────────────
+
+	/**
+	 * Which transport carries audio frames, mirrored from FVoiceConfig on
+	 * Initialize(). Editable on the object in the editor and settable from a
+	 * Blueprint graph, which is the "one variable / one checkbox" the docs promise:
+	 *
+	 *  - Auto: bind UDP when the relay issues a token, otherwise (silently, as
+	 *    before) keep the WebSocket data plane.
+	 *  - WebSocket: never open a UDP socket, even when a token is issued. v2
+	 *    framing stays byte-identical, so these peers interoperate with UDP peers.
+	 *  - Udp: the plane is required. Audio frames are not carried over the
+	 *    WebSocket and a failure to get UDP up raises OnError instead of degrading.
+	 *
+	 * Changing it does not touch a live session: the new value applies on the next
+	 * JoinRoom (the plane for the current room is snapshotted when the room is set).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Callum|Transport")
+	ECallumTransportMode TransportMode;
+
+	/**
+	 * Pin the UDP data-plane host; empty = use the host the relay advertises.
+	 * Needed because the control plane sits behind a proxied domain that carries no
+	 * UDP at all (README, "Transport selection"): measured 2026-12-04,
+	 * callem.cloudfort.ir answers on 185.143.234.64 / 185.143.233.64 and is silent
+	 * on UDP/1111, while 194.62.43.188:1111 answers a v2 handshake in ~35 ms.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Callum|Transport")
+	FString UdpHostOverride;
+
+	/** Pin the UDP data-plane port; 0 = use the port the relay advertises. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Callum|Transport")
+	int32 UdpPortOverride;
+
+	/**
+	 * Set the transport for the next join. Safe to call mid-call: it never closes
+	 * the live socket or restarts the control channel, so no frame is dropped.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Callum|Transport")
+	void SetTransportMode(ECallumTransportMode InMode);
+
+	/** The mode the next JoinRoom will run under. */
+	UFUNCTION(BlueprintPure, Category = "Callum|Transport")
+	ECallumTransportMode GetTransportMode() const { return TransportMode; }
+
+	/**
+	 * Pin the UDP endpoint, independently of what the relay advertises. Empty host
+	 * leaves the advertised host alone; a non-positive port leaves the advertised
+	 * port alone. Takes effect on the next bind (i.e. the next join).
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Callum|Transport")
+	void SetUdpEndpointOverride(const FString& InHost, int32 InPort);
+
+	UFUNCTION(BlueprintPure, Category = "Callum|Transport")
+	FString GetUdpHostOverride() const { return UdpHostOverride; }
+
+	UFUNCTION(BlueprintPure, Category = "Callum|Transport")
+	int32 GetUdpPortOverride() const { return UdpPortOverride; }
+
+	/**
+	 * True when UDP is mandatory, i.e. when GetTransportName() reading "websocket"
+	 * means the microphone is muted rather than degraded. GetTransportName() keeps
+	 * its published "udp" / "websocket" vocabulary; this disambiguates the latter.
+	 */
+	UFUNCTION(BlueprintPure, Category = "Callum|Transport")
+	bool IsUdpRequired() const;
+
+	/** The mode the live room is actually running under (Auto until one is joined). */
+	UFUNCTION(BlueprintPure, Category = "Callum|Transport")
+	ECallumTransportMode GetActiveTransportMode() const;
+
 	// ── spatial audio (v2) ──────────────────────────────────────────
 
 	/**
@@ -509,6 +580,13 @@ private:
 	void FlushPendingEvents();
 	void MaybeReportStats();              // throttled {"type":"stats","rtt_us":..}
 	void RaiseDegraded(const FString& Reason);
+
+	/**
+	 * Loud counterpart of RaiseDegraded, used only when ECallumTransportMode::Udp is
+	 * active: the plane is required, so an outage is an error the app must see
+	 * (OnError) rather than a degradation note it has to go looking for.
+	 */
+	void RaiseUdpFailure(const FString& Reason);
 	void RecomputePeerGains(const FString& PeerId);
 
 	void Cleanup();
@@ -554,12 +632,24 @@ private:
 	mutable FCriticalSection SendLock;
 
 	std::atomic<bool> bChannelActive{ false }; // room speaks v2 (ack seen)
+
+	/**
+	 * The transport mode the current room is running under, snapshotted in
+	 * JoinRoom. The capture thread and the UDP rx thread read it, so it is atomic
+	 * rather than lock-guarded: flipping the editor dropdown mid-call must not
+	 * yank the plane out from under live audio, and must not need SendLock.
+	 */
+	std::atomic<ECallumTransportMode> ActiveTransportMode{ ECallumTransportMode::Auto };
+
+	/** Udp mode refused the WebSocket carry: report the drop once per plane, not per frame. */
+	bool bUdpCarryRefusedReported = false; // under SendLock
 	FString RoomCodec;               // authoritative codec name
 	bool bRoomUsesOpus = true;
 	bool bReceiveUnsupportedReported = false; // report an undecodable room once, loudly
 	bool bTransmitUnsupportedReported = false;
 	FString TransportName = TEXT("websocket"); // written on the game thread only
 	FString DegradedReason;                    // written on the game thread only (events flush here)
+	FString LastTransportError;                // written on the game thread only; dedupes the loud Udp report
 
 	bool bInitialized = false;       // Initialize() called (guards double-init re-binding)
 

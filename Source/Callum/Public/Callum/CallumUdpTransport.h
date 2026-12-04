@@ -7,12 +7,44 @@
 #include <atomic>
 #include "HAL/PlatformAtomics.h"
 #include "Callum/CallumProtocol.h"
+#include "Callum/VoiceConfig.h"
 
 struct FIPv4Endpoint;
 class FInternetAddr;
 class FSocket;
 class FRunnableThread;
 class FCallumUdpChannel;
+
+/**
+ * The whole UDP-versus-WebSocket switch, as pure functions. Every place that could
+ * open a UDP socket or move an audio frame asks these instead of re-deriving the
+ * rules, so the mode cannot be honoured on one path and forgotten on another, and
+ * so the contract is assertable without a relay, a socket or a running engine.
+ */
+namespace CallumTransport
+{
+	/**
+	 * Resolve a requested mode against the legacy bEnableUdp kill switch. A false
+	 * bEnableUdp means "no UDP socket under any circumstances", so it folds every
+	 * mode down to WebSocket rather than contradicting it.
+	 */
+	CALLUM_API ECallumTransportMode EffectiveMode(ECallumTransportMode Mode, bool bEnableUdpLegacy);
+
+	/** Whether a UDP socket may be opened at all (Auto or Udp). */
+	CALLUM_API bool AllowsUdp(ECallumTransportMode Mode, bool bEnableUdpLegacy);
+
+	/** Whether UDP is mandatory, i.e. audio must not fall back to the WebSocket. */
+	CALLUM_API bool RequiresUdp(ECallumTransportMode Mode, bool bEnableUdpLegacy);
+
+	/** Whether an audio frame may be handed to the WebSocket data path. */
+	CALLUM_API bool CarriesAudioOverWebSocket(ECallumTransportMode Mode, bool bEnableUdpLegacy);
+
+	/** The UDP host to dial: a non-empty override always beats the advertisement. */
+	CALLUM_API FString ResolveHost(const FString& AdvertisedHost, const FString& HostOverride);
+
+	/** The UDP port to dial: a positive override beats the advertised port. */
+	CALLUM_API int32 ResolvePort(int32 AdvertisedPort, int32 PortOverride);
+}
 
 /**
  * Callbacks from the UDP data plane. Every method runs on the receive thread;

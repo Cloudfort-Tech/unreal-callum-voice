@@ -11,6 +11,45 @@
 #include "Serialization/JsonSerializer.h"
 #include "Dom/JsonObject.h"
 
+// ── transport policy ─────────────────────────────────────────────────────────
+
+namespace CallumTransport
+{
+	ECallumTransportMode EffectiveMode(ECallumTransportMode Mode, bool bEnableUdpLegacy)
+	{
+		// bEnableUdp is the older switch and stays the stronger one: switched off it
+		// forbids UDP whatever the mode asks for, so no combination can mean
+		// "required but disabled".
+		return bEnableUdpLegacy ? Mode : ECallumTransportMode::WebSocket;
+	}
+
+	bool AllowsUdp(ECallumTransportMode Mode, bool bEnableUdpLegacy)
+	{
+		return EffectiveMode(Mode, bEnableUdpLegacy) != ECallumTransportMode::WebSocket;
+	}
+
+	bool RequiresUdp(ECallumTransportMode Mode, bool bEnableUdpLegacy)
+	{
+		return EffectiveMode(Mode, bEnableUdpLegacy) == ECallumTransportMode::Udp;
+	}
+
+	bool CarriesAudioOverWebSocket(ECallumTransportMode Mode, bool bEnableUdpLegacy)
+	{
+		return EffectiveMode(Mode, bEnableUdpLegacy) != ECallumTransportMode::Udp;
+	}
+
+	FString ResolveHost(const FString& AdvertisedHost, const FString& HostOverride)
+	{
+		const FString Trimmed = HostOverride.TrimStartAndEnd();
+		return Trimmed.IsEmpty() ? AdvertisedHost : Trimmed;
+	}
+
+	int32 ResolvePort(int32 AdvertisedPort, int32 PortOverride)
+	{
+		return PortOverride > 0 ? PortOverride : AdvertisedPort;
+	}
+}
+
 // ── receive thread ───────────────────────────────────────────────────────────
 
 class FCallumUdpReceiveThread : public FRunnable
@@ -119,6 +158,21 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 	Listener = InListener;
 	RoomId = Handshake.RoomId;
 	PeerId = Handshake.PeerId;
+
+	// An unresolved endpoint is a configuration fault, not something to swallow: the
+	// caller either set UdpHostOverride/UdpPortOverride or the relay advertised a
+	// token, and one of those two has to name a real socket address.
+	if (Host.TrimStartAndEnd().IsEmpty() || Port <= 0 || Port > 65535)
+	{
+		const FString Unresolved = FString::Printf(TEXT("udp endpoint unresolved: host='%s' port=%d"
+			" (relay advertisement plus UdpHostOverride/UdpPortOverride)"), *Host, Port);
+		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: %s"), *Unresolved);
+		if (Listener)
+		{
+			Listener->OnUdpFailed(Unresolved);
+		}
+		return false;
+	}
 
 	FString Error;
 	RemoteAddr = ResolveEndpoint(Host, Port, Error);

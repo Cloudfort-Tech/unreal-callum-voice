@@ -7,6 +7,32 @@
 #include "Callum/VoiceConfig.generated.h"
 
 /**
+ * Which transport carries the audio data plane. One switch, three settings, spelled
+ * the same in every Callum SDK (Java TransportMode, .NET/Unity, Swift/Flutter/web)
+ * so a choice made on one platform means the same on another.
+ *
+ * The WebSocket control channel always runs — authentication, joins, spatial
+ * bookkeeping and the udp_token handshake travel over it. This enum only decides
+ * what happens to audio frames once the relay hands out a token.
+ */
+UENUM(BlueprintType)
+enum class ECallumTransportMode : uint8
+{
+	/** Default, and today's behaviour: bind UDP when the relay issues a token, and
+	 *  if the handshake never completes silently keep the WebSocket data plane. */
+	Auto		UMETA(DisplayName = "Auto (UDP when possible)"),
+
+	/** Never open a UDP socket, even when a token is issued. The v2 frames put on
+	 *  the WebSocket stay byte-identical, so these peers interoperate with UDP. */
+	WebSocket	UMETA(DisplayName = "WebSocket / TCP only"),
+
+	/** The UDP plane is required: audio frames are not carried over the WebSocket,
+	 *  and a failure to establish UDP is reported as an error rather than degraded
+	 *  away. */
+	Udp			UMETA(DisplayName = "UDP required")
+};
+
+/**
  * Configuration for connecting to the voice chat service
  */
 USTRUCT(BlueprintType)
@@ -68,7 +94,36 @@ struct FVoiceConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice|V2")
 	bool bUseProtocolV2 = true;
 
-	/** Use the UDP data plane once the relay hands out a udp_token; falls back to WebSocket binary frames. */
+	/**
+	 * Which transport carries audio: Auto (bind UDP on a token, else stay on the
+	 * WebSocket), WebSocket (never a UDP socket) or Udp (plane required, failure
+	 * reported loudly). See the "Transport selection" section of the README.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice|V2")
+	ECallumTransportMode TransportMode = ECallumTransportMode::Auto;
+
+	/**
+	 * Pin the UDP data-plane host, ignoring what the relay advertises. Empty (the
+	 * default) uses the advertised host.
+	 *
+	 * Measured 2026-12-04 on the live deployment: the control plane answers behind
+	 * callem.cloudfort.ir (185.143.234.64 / 185.143.233.64, a reverse proxy that
+	 * carries no UDP — a handshake datagram there got no answer in 3 s), while UDP
+	 * answers on the raw public IP 194.62.43.188:1111 (35 ms). A client that trusts
+	 * the advertised name alone therefore never reaches the data plane.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice|V2")
+	FString UdpHostOverride;
+
+	/** Port pin for the UDP data plane. 0 (the default) uses the advertised port. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice|V2")
+	int32 UdpPortOverride = 0;
+
+	/**
+	 * Legacy kill switch, kept meaningful: false forces WebSocket transport under
+	 * every mode (see CallumTransport::EffectiveMode), so it can never contradict
+	 * TransportMode. Prefer TransportMode for new code.
+	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice|V2")
 	bool bEnableUdp = true;
 
@@ -147,6 +202,8 @@ struct FVoiceConfig
 		, bNoiseSuppression(true)
 		, bAutoGainControl(true)
 		, bUseProtocolV2(true)
+		, TransportMode(ECallumTransportMode::Auto)
+		, UdpPortOverride(0)
 		, bEnableUdp(true)
 		, UdpHandshakeTimeoutSeconds(5.0f)
 		, PingIntervalSeconds(1.0f)

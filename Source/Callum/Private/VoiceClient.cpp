@@ -32,6 +32,8 @@ struct FCallumEvent
 		CodecConfigured,
 		Degraded,
 		Transport,
+		/** ECallumTransportMode::Udp plane down: an error, not a degradation note. */
+		Error,
 	};
 
 	EType Type = EType::PeerJoined;
@@ -125,6 +127,14 @@ static void StopCallumTicker(FTSTicker::FDelegateHandle& Handle)
 UVoiceClient::UVoiceClient()
 {
 	UdpSink.Owner = this;
+
+	// The three transport properties are UPROPERTYs on a UObject, so they are set
+	// here rather than with in-class initializers: a Blueprint-created object has to
+	// start at the documented default (Auto = today's behaviour) even if Initialize
+	// is never reached.
+	TransportMode = ECallumTransportMode::Auto;
+	UdpHostOverride.Empty();
+	UdpPortOverride = 0;
 }
 
 void UVoiceClient::Initialize(const FVoiceConfig& InConfig)
@@ -139,6 +149,15 @@ void UVoiceClient::Initialize(const FVoiceConfig& InConfig)
 	}
 
 	Config = InConfig;
+
+	// The config is the input, the UPROPERTYs are the live state: seeding them here
+	// means a C++ caller that set FVoiceConfig::TransportMode and a Blueprint author
+	// that only touches the dropdown drive the same three fields, and GetTransportMode
+	// always reports what the next join will actually do.
+	TransportMode = Config.TransportMode;
+	UdpHostOverride = Config.UdpHostOverride;
+	UdpPortOverride = Config.UdpPortOverride;
+	ActiveTransportMode = TransportMode;
 
 	Field.MinDistance = FMath::Max(0.001f, Config.SpatialMinDistance);
 	Field.MaxDistance = FMath::Max(Field.MinDistance + 0.001f, Config.SpatialMaxDistance);
@@ -176,6 +195,9 @@ void UVoiceClient::Initialize(const FString& ApiKey)
 	Cfg.bUseTls = true;
 	Cfg.bUseProtocolV2 = true;
 	Cfg.bEnableUdp = true;
+	// Quick start keeps today's behaviour: UDP when the relay issues a token, WebSocket
+	// otherwise. Set the TransportMode node (or the dropdown) after this to pin it.
+	Cfg.TransportMode = ECallumTransportMode::Auto;
 	Cfg.bUseOpus = true; // honestly degrades to pcm16 unless libopus is vendored
 	Cfg.PeerId = FString::Printf(TEXT("ue-%s"), *FGuid::NewGuid().ToString(EGuidFormats::Digits));
 	Initialize(Cfg);
@@ -295,6 +317,12 @@ void UVoiceClient::JoinRoom(const FString& RoomId)
 		// under the same lock.
 		FScopeLock Guard(&SendLock);
 		CurrentRoom = RoomId;
+
+		// Snapshot the transport switch for this room. A mid-call SetTransportMode
+		// therefore applies on the next join instead of yanking the plane out from
+		// under live audio, and the fresh plane gets a fresh error report.
+		ActiveTransportMode = TransportMode;
+		bUdpCarryRefusedReported = false;
 	}
 
 	if (Audio.IsValid())
@@ -360,9 +388,12 @@ void UVoiceClient::LeaveRoom()
 		RoomCodec.Empty();
 		bRoomUsesOpus = true;
 		bChannelActive = false;
+		bUdpCarryRefusedReported = false;
+		ActiveTransportMode = TransportMode;
 	}
 	bReceiveUnsupportedReported = false;
 	bTransmitUnsupportedReported = false;
+	LastTransportError.Empty();
 
 	StopCallumTicker(SpeakingTickerHandle);
 
@@ -563,6 +594,51 @@ void UVoiceClient::Dispose()
 	bInitialized = false;
 }
 
+// ── transport selection ──────────────────────────────────────────────────────
+//
+// One switch for the audio data plane, mirrored by every Callum SDK. These write the
+// request the next join reads; they never touch a bound socket, so calling any of them
+// mid-call cannot drop a frame or restart the control channel.
+
+void UVoiceClient::SetTransportMode(ECallumTransportMode InMode)
+{
+	TransportMode = InMode;
+	// Keep the config in step so an app that reads Config back sees the truth.
+	Config.TransportMode = InMode;
+	UE_LOG(LogCallum, Log, TEXT("Callum transport mode set to %d (applies on the next join; live session unchanged)"),
+		(int32)InMode);
+}
+
+void UVoiceClient::SetUdpEndpointOverride(const FString& InHost, int32 InPort)
+{
+	UdpHostOverride = InHost;
+	UdpPortOverride = InPort > 0 ? InPort : 0;
+	Config.UdpHostOverride = UdpHostOverride;
+	Config.UdpPortOverride = UdpPortOverride;
+	UE_LOG(LogCallum, Log, TEXT("Callum UDP endpoint override: host='%s' port=%d (empty/0 keeps the relay advertisement)"),
+		*UdpHostOverride, UdpPortOverride);
+}
+
+bool UVoiceClient::IsUdpRequired() const
+{
+	return CallumTransport::RequiresUdp(TransportMode, Config.bEnableUdp);
+}
+
+ECallumTransportMode UVoiceClient::GetActiveTransportMode() const
+{
+	return ActiveTransportMode.load();
+}
+
+void UVoiceClient::RaiseUdpFailure(const FString& Reason)
+{
+	// Queued rather than broadcast: this is reached from the capture thread and the
+	// UDP rx thread, and a Blueprint OnError handler may call back into the client.
+	TSharedPtr<FCallumEvent> Event = MakeShared<FCallumEvent>();
+	Event->Type = FCallumEvent::EType::Error;
+	Event->Text = Reason;
+	QueueEvent(Event);
+}
+
 // ── WebSocket handlers ───────────────────────────────────────────────────────
 
 void UVoiceClient::SetupWebSocket()
@@ -614,7 +690,11 @@ void UVoiceClient::Announce()
 
 void UVoiceClient::RequestUdpChannel()
 {
-	if (!Config.bEnableUdp || State < EVoiceClientState::Connected)
+	// WebSocket mode does not even ask: the token would only be an offer to open a
+	// socket this mode is not allowed to create. BindUdpFromToken refuses one that
+	// arrives unsolicited, so the relay cannot defeat the switch either way.
+	if (!CallumTransport::AllowsUdp(ActiveTransportMode.load(), Config.bEnableUdp)
+		|| State < EVoiceClientState::Connected)
 	{
 		return;
 	}
@@ -1230,6 +1310,19 @@ void UVoiceClient::SendCaptured(const TArray<int16>& Samples)
 		{
 			return; // UDP data plane: the fast path the whole protocol exists for
 		}
+		// TransportMode::Udp makes the plane a requirement, not a preference: an
+		// unbound UDP socket is an outage, and quietly threading audio through TCP
+		// is exactly what the mode exists to prevent. Reported once per plane.
+		if (!CallumTransport::CarriesAudioOverWebSocket(ActiveTransportMode.load(), Config.bEnableUdp))
+		{
+			if (!bUdpCarryRefusedReported)
+			{
+				bUdpCarryRefusedReported = true;
+				RaiseUdpFailure(TEXT("UDP required but not bound: microphone frames are dropped instead of"
+					" carried over the WebSocket (ECallumTransportMode::Udp; use Auto to allow the fallback)"));
+			}
+			return;
+		}
 		if (WebSocket.IsValid() && WebSocket->IsConnected())
 		{
 			const TArray<uint8> Packet = FCallumProtocol::EncodeAudio(CurrentRoom, Config.PeerId, Seq, Data, Len);
@@ -1269,7 +1362,18 @@ void UVoiceClient::SendCaptured(const TArray<int16>& Samples)
 
 void UVoiceClient::BindUdpFromToken(const FString& Host, int32 Port, const FString& Token, const FString& RoomCodec)
 {
-	if (!Config.bEnableUdp || Token.IsEmpty() || Host.IsEmpty() || Port <= 0)
+	// The mode gate, part one: WebSocket mode never reaches the socket, even though
+	// the relay keeps pushing tokens. The room codec is still honoured — it governs
+	// the frames we put on the WebSocket, which is the whole point of the mode.
+	if (!CallumTransport::AllowsUdp(ActiveTransportMode.load(), Config.bEnableUdp))
+	{
+		if (!RoomCodec.IsEmpty())
+		{
+			ConfigureRoom(RoomCodec);
+		}
+		return;
+	}
+	if (Token.IsEmpty())
 	{
 		return;
 	}
@@ -1289,8 +1393,17 @@ void UVoiceClient::TryBindUdp()
 {
 	// Called on the game thread from the udp_token handler.
 	FString RoomAtBind;
+	FString Host;
+	int32 Port = 0;
+	bool bNoEndpoint = false;
 	{
 		FScopeLock Guard(&SendLock);
+		// The mode gate, part two, next to the socket itself: no channel is created
+		// in a mode that forbids UDP.
+		if (!CallumTransport::AllowsUdp(ActiveTransportMode.load(), Config.bEnableUdp))
+		{
+			return;
+		}
 		if (UdpToken.IsEmpty() || CurrentRoom.IsEmpty())
 		{
 			return; // bind once the client actually joins a room
@@ -1299,7 +1412,38 @@ void UVoiceClient::TryBindUdp()
 		{
 			return;
 		}
-		RoomAtBind = CurrentRoom;
+
+		// The override beats the relay advertisement in both directions: the domain
+		// the control channel came from may not answer UDP at all (README, transport
+		// selection), and a deliberate override is never quietly dropped.
+		Host = CallumTransport::ResolveHost(UdpHost, UdpHostOverride);
+		Port = CallumTransport::ResolvePort(UdpPort, UdpPortOverride);
+		if (Host.IsEmpty() || Port <= 0)
+		{
+			bNoEndpoint = true;
+		}
+		else
+		{
+			RoomAtBind = CurrentRoom;
+			bUdpCarryRefusedReported = false; // a fresh plane earns a fresh report
+		}
+	}
+
+	if (bNoEndpoint)
+	{
+		const FString Reason = FString::Printf(TEXT("UDP data plane has no usable endpoint: host='%s' port=%d."
+			" Set UdpHostOverride/UdpPortOverride (the relay's advertisement plus the override decide this)"
+			" or use ECallumTransportMode::WebSocket."), *Host, Port);
+		if (CallumTransport::RequiresUdp(ActiveTransportMode.load(), Config.bEnableUdp))
+		{
+			UE_LOG(LogCallum, Error, TEXT("Callum UDP: %s"), *Reason);
+			RaiseUdpFailure(Reason);
+		}
+		else
+		{
+			RaiseDegraded(Reason);
+		}
+		return;
 	}
 
 	TUniquePtr<FCallumUdpChannel> Old;
@@ -1323,7 +1467,7 @@ void UVoiceClient::TryBindUdp()
 	Handshake.bSpatial = Config.bEnableSpatialAudio;
 	Handshake.BitrateBps = Config.OpusBitrate;
 
-	if (!NewChannel->Start(UdpHost, UdpPort, Handshake, Config.UdpHandshakeTimeoutSeconds, &UdpSink))
+	if (!NewChannel->Start(Host, Port, Handshake, Config.UdpHandshakeTimeoutSeconds, &UdpSink))
 	{
 		return; // NewChannel tears down; OnUdpFailed already reported
 	}
@@ -1385,6 +1529,17 @@ void UVoiceClient::OnUdpAcknowledged(const FString& Codec, bool bRoomSpatial)
 
 void UVoiceClient::OnUdpFailed(const FString& Reason)
 {
+	// Runs on the UDP rx thread; everything below is queued, nothing broadcasts here.
+	if (CallumTransport::RequiresUdp(ActiveTransportMode.load(), Config.bEnableUdp))
+	{
+		// Required plane: an error, and deliberately no "websocket" transport event —
+		// claiming that would advertise a fallback this mode refuses to use.
+		UE_LOG(LogCallum, Error, TEXT("Callum UDP required and unavailable: %s"), *Reason);
+		RaiseUdpFailure(FString::Printf(TEXT("UDP data plane required but unavailable: %s;"
+			" audio is not carried over the WebSocket in ECallumTransportMode::Udp"), *Reason));
+		return;
+	}
+
 	UE_LOG(LogCallum, Log, TEXT("Callum UDP: %s — continuing on the WebSocket data path"), *Reason);
 	TSharedPtr<FCallumEvent> Event = MakeShared<FCallumEvent>();
 	Event->Type = FCallumEvent::EType::Degraded;
@@ -1562,6 +1717,17 @@ void UVoiceClient::FlushPendingEvents()
 				TransportName = Event->Text;
 				UE_LOG(LogCallum, Log, TEXT("Callum transport: %s"), *TransportName);
 				OnTransportChanged.Broadcast(TransportName);
+			}
+			break;
+
+		case FCallumEvent::EType::Error:
+			// The loud half of Udp mode: a plane that will not come up is an error, not
+			// a silent degradation. Deduped here on the game thread so a reconnect loop
+			// cannot flood a Blueprint OnError handler; a changed reason always gets through.
+			if (!LastTransportError.Equals(Event->Text))
+			{
+				LastTransportError = Event->Text;
+				RaiseError(Event->Text);
 			}
 			break;
 		}
@@ -1795,9 +1961,12 @@ void UVoiceClient::Cleanup()
 		UdpHost.Empty();
 		UdpPort = 0;
 		UdpToken.Empty();
+		bUdpCarryRefusedReported = false;
+		ActiveTransportMode = TransportMode;
 	}
 	TransportName = TEXT("websocket");
 	DegradedReason.Empty();
+	LastTransportError.Empty();
 	bReceiveUnsupportedReported = false;
 	bTransmitUnsupportedReported = false;
 	LatencyNanos = 0;

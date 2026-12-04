@@ -4,7 +4,7 @@ Real-time voice chat for Unreal Engine, speaking the same **Callum wire protocol
 
 What this plugin actually does, as of this version:
 
-- **UDP data plane** (`FSocket`/`FUdpSocketBuilder`) for audio and spatial packets, with the WebSocket kept as control channel and as the byte-identical fallback carrier for the same frames.
+- **UDP data plane** (`FSocket`/`FUdpSocketBuilder`) for audio and spatial packets, with the WebSocket kept as control channel and as the byte-identical fallback carrier for the same frames. Which of the two carries audio is one switch — `ECallumTransportMode::Auto` / `WebSocket` / `Udp`, plus `UdpHostOverride`/`UdpPortOverride` for relays whose advertised host cannot carry UDP (see [Transport selection](#transport-selection-udp--websocket)).
 - **Opus HD codec with in-band FEC and DTX**, driven through a thin wrapper over `opus_encoder_ctl` (`OPUS_SET_INBAND_FEC`, `OPUS_SET_PACKET_LOSS_PERC`, `OPUS_SET_DTX`, `OPUS_SET_BITRATE`, `OPUS_SET_COMPLEXITY`). Opus requires vendoring libopus (below); without it the plugin runs **PCM16 inside v2 framing** and raises an explicit degraded event — the config flag is never silently dead.
 - **3D spatial audio**: per-peer positions (`SetPeerPosition`) become distance-falloff + equal-power pan gains applied in the playback mix; your own position is shared with the room via v2 spatial packets (`PublishListenerPosition`).
 - **Noise gate** (adaptive floor + 220 ms hangover) on the captured float path, ported 1:1 from the Java/.NET `NoiseGate`, plus a mic-level getter.
@@ -69,7 +69,79 @@ types: 01 handshake 02 audio 03 spatial 04 ping 05 pong 06 bye 07 ack 08 error
 - Room/peer ids are UTF-8 (Persian room names work), clamped to 255 bytes on code-point boundaries.
 - The WebSocket control channel is JSON text: `hello` → `hello_ack`, `join`, `leave`, `spatial`, `stats`, `ping` → `pong`, `udp_token` / `udp_token_refresh`.
 - The relay issues a `udp_token`; the UDP handshake authenticates it and pins the room codec (first joiner decides). After a room switch the plugin requests a fresh token and re-binds, because the relay drops packets whose header ids don't match the authenticated session.
-- The three shared hex vectors (audio / spatial / ping) that every SDK asserts are in `Source/Callum/Private/Tests/CallumProtocolTests.cpp` — run `Callum.Protocol.*` in Session Frontend (or `Automation RunTests Callum.Protocol`) to verify byte compatibility.
+- The three shared hex vectors (audio / spatial / ping) that every SDK asserts are in `Source/Callum/Private/Tests/CallumProtocolTests.cpp` — run `Callum.Protocol.*` in Session Frontend (or `Automation RunTests Callum.Protocol`) to verify byte compatibility. The transport switch has its own suite: `Callum.Transport.*`.
+
+## Transport selection (UDP / WebSocket)
+
+One decision — does the audio data plane run over UDP or over the WebSocket? — is
+expressed by a single value, `ECallumTransportMode`, spelled the same in every Callum
+SDK (Java `TransportMode`, and the same three cases in .NET/Unity, Swift/Flutter/RN and
+web). The WebSocket control channel always runs; the mode only decides what happens to
+audio frames once the relay hands out a `udp_token`.
+
+> **Verification status: statically reviewed, not compiled.** There is no Unreal Build
+> Tool on the authoring machine, so this section describes reviewed source, not a build
+> artefact. The `Callum.Transport.*` automation tests below have not been executed here
+> either — run `Automation RunTests Callum.Transport` in your project. The equivalent
+> policy is executed and green in the Java SDK (`VoiceTransportModeTest`, 13 cases).
+
+Set it whichever way suits you — all three routes reach the same state:
+
+```cpp
+// 1. On the config object, before Initialize (Blueprint: the same fields are on the component).
+FVoiceConfig Cfg;
+Cfg.Server       = TEXT("callem.cloudfort.ir");
+Cfg.ApiKey       = TEXT("vc_live_...");
+Cfg.PeerId       = TEXT("player-1");
+Cfg.TransportMode = ECallumTransportMode::Udp;   // Auto | WebSocket | Udp
+Client->Initialize(Cfg);
+
+// 2. As an editor dropdown: select the UVoiceClient object and use
+//    Details → Callum|Transport → Transport Mode (+ Udp Host Override / Udp Port Override).
+
+// 3. From C++ or Blueprint at runtime — applies on the next JoinRoom, and by itself
+//    never tears down a live session:
+Client->SetTransportMode(ECallumTransportMode::WebSocket);
+Client->SetUdpEndpointOverride(TEXT("194.62.43.188"), 1111);
+```
+
+| Mode | Opens a UDP socket? | Audio on the WebSocket? | If UDP never comes up |
+|------|--------------------|-------------------------|-----------------------|
+| `Auto` (default) | Yes, on a relay token | Yes, until the handshake is acked, then no | Silent fallback to the WebSocket — today's behaviour, unchanged |
+| `WebSocket` | **Never**, even with a token | Always (v2 frames byte-identical, so these peers still interoperate with UDP peers) | Nothing to fall back from; `GetTransportName()` is `websocket` |
+| `Udp` | Yes, and it is required | **No — frames are dropped rather than carried** | Loud: `UE_LOG(Error)` + `OnError`, mic stays quiet until the plane is up |
+
+`Auto` is the default, so an existing project that never touches the dropdown keeps
+behaving exactly as before. `bEnableUdp` is not a dead flag: `false` folds *any* mode
+down to `WebSocket` (`CallumTransport::EffectiveMode`), so the legacy kill switch can
+never be contradicted by, or contradict, the new one.
+
+**The endpoint overrides, and why they are not cosmetic.** The relay advertises its own
+host, but the control plane sits behind a domain and reverse proxy that cannot carry UDP.
+Measured 2026-12-04 from this machine: a v2 handshake datagram to `callem.cloudfort.ir`
+(resolves to `185.143.234.64` / `185.143.233.64`) got **no answer within 3 s**, while the
+same datagram to the raw public IP `194.62.43.188:1111` was **answered in ~35 ms** with a
+v2 packet. So a client that trusts the advertisement alone never reaches the data plane:
+
+```cpp
+// Empty override (default) = use the relay's advertised host. 0 = advertised port.
+Cfg.UdpHostOverride = TEXT("194.62.43.188");
+Cfg.UdpPortOverride = 1111;
+```
+
+Each half is independent, and `ECallumTransportMode::WebSocket` ignores both (no socket
+is ever allocated to dial them). `GetActiveTransportMode()` reports the mode the *live*
+room is running under — the value snapshotted at `JoinRoom`, which is what the capture
+and UDP receive threads consult. `GetTransportName()` keeps its published vocabulary
+(`"udp"` / `"websocket"`); combine it with `IsUdpRequired()` to tell a genuine WebSocket
+session apart from a Udp session that has not come up yet.
+
+Tests for the four behaviours live in
+`Source/Callum/Private/Tests/CallumTransportModeTests.cpp` (`websocket mode never binds`,
+`udp mode refuses the WebSocket carry`, `auto still binds on a token`, `override beats the
+advertisement`, plus the full mode matrix), all asserted against the pure
+`CallumTransport` policy functions in `CallumUdpTransport.h` — no relay, socket or running
+engine needed, which is what makes them runnable in a headless automation pass.
 
 ## Quick start (C++)
 
@@ -129,6 +201,7 @@ graph-created client runs with or without a level actor.
 | Area | Members |
 |------|---------|
 | Lifecycle | `CreateClient` (Blueprint), `Initialize`, `Connect`, `Disconnect`, `Dispose`, `JoinRoom`, `LeaveRoom` |
+| Transport | `TransportMode` + `UdpHostOverride`/`UdpPortOverride` (editor dropdown, `Callum|Transport`), `SetTransportMode`, `GetTransportMode`, `SetUdpEndpointOverride`, `GetUdpHostOverride`, `GetUdpPortOverride`, `IsUdpRequired`, `GetActiveTransportMode` — see [Transport selection](#transport-selection-udp--websocket) |
 | Media | `EnableMic`/`DisableMic`/`ToggleMic`, `EnableSpeaker`/`DisableSpeaker`/`ToggleSpeaker` |
 | Peers | `GetPeers`, `IsPeerSpeaking` (+ `OnPeerJoined/Left/Speaking/Stopped/Moved`) |
 | Spatial | `SetPeerPosition`, `SetListenerPosition`, `PublishListenerPosition`, `OnPeerMoved` |
@@ -170,15 +243,17 @@ Source/Callum/
 │   ├── CallumProtocol.h          # v2 framing, UTF-8 clamp, BE helpers, hex helpers
 │   ├── CallumAudioDsp.h          # FCallumNoiseGate + FCallumSpatialField (Java port)
 │   ├── CallumOpusCodec.h         # libopus wrapper (guarded), gap/FEC/PLC policy
-│   ├── CallumUdpTransport.h      # UDP data plane: handshake, keepalive, RTT pings
+│   ├── CallumUdpTransport.h      # UDP data plane: handshake, keepalive, RTT pings + CallumTransport policy
 │   ├── AudioEngine.h             # capture + FCallumStream playback interface
-│   ├── VoiceConfig.h             # v2 / Opus / DSP / spatial configuration
+│   ├── VoiceConfig.h             # v2 / transport mode / Opus / DSP / spatial configuration
 │   ├── VoiceClient.h             # UObject/BP API
 │   └── VoiceClientState.h
 ├── Private/
 │   ├── CallumProtocol.cpp  CallumAudioDsp.cpp  CallumOpusCodec.cpp
 │   ├── CallumUdpTransport.cpp  AudioEngine.cpp  VoiceClient.cpp  Callum.cpp
-│   └── Tests/CallumProtocolTests.cpp   # shared vector assertions
+│   └── Tests/
+│       ├── CallumProtocolTests.cpp        # shared vector assertions
+│       └── CallumTransportModeTests.cpp   # UDP/WebSocket switch contract
 └── ThirdParty/libopus/           # you add this (see Installation)
 ```
 
@@ -187,7 +262,8 @@ Source/Callum/
 | Symptom | Check |
 |---------|-------|
 | `OnCodecDegraded: libopus not linked` | Vendor libopus per the layout above; until then the room runs PCM16-in-v2 (still interoperable). |
-| `GetTransportName()` stays `websocket` | UDP blocked or handshake timeout — the log says which (`Callum UDP: …`). The fallback is automatic and intended. |
+| `GetTransportName()` stays `websocket` | UDP blocked or handshake timeout — the log says which (`Callum UDP: …`). Under `Auto` the fallback is automatic and intended; under `Udp` it is an error, and `OnError` fires instead of a quiet degradation. |
+| `OnError: UDP data plane required but unavailable` | You are in `ECallumTransportMode::Udp` and the plane is not up, so the mic is deliberately silent rather than quietly rerouted. Check the advertised endpoint against the override (see [Transport selection](#transport-selection-udp--websocket)) — a relay name behind a reverse proxy answers on TCP only. |
 | `GetNegotiatedCodec()` ≠ your request | Correct behaviour: the room's first joiner pins the codec (relay-authoritative). Loud event, never silent. |
 | No mic input | `EnableMic` requires `State == InRoom`; check `Audio` engine creation on your platform (mobile returns null). |
 | Room ids garbled server-side | Update to this build — ids must be UTF-8 clamped on code-point boundaries (`CallumProtocol.cpp`). |
