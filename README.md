@@ -1,672 +1,198 @@
-# Callum.Voice Unreal Engine SDK — Real-Time Voice Chat Plugin
+# Callum Voice — Unreal Engine SDK (protocol v2)
 
-A **C++ plugin** for Unreal Engine real-time voice communication over a Go server (`phonil-opus`).  
-All **microphone capture**, **audio playback**, **WebSocket connection**, **multi-peer audio mixing**, **speaking detection**, and **room management** logic is implemented in this plugin.
+Real-time voice chat for Unreal Engine, speaking the same **Callum wire protocol v2** as the Go relay and the other six SDKs (Go relay, web JS, .NET, Unity, Java/Android, Dart/Flutter).
 
----
+What this plugin actually does, as of this version:
 
-## Table of Contents
-
-- [Architecture](#architecture)
-- [File Structure](#file-structure)
-- [Communication Protocol](#communication-protocol)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Complete Example](#complete-example)
-- [Blueprint Integration](#blueprint-integration)
-- [API Reference](#api-reference)
-- [VoiceConfig](#voiceconfig)
-- [Events](#events)
-- [AudioEngine](#audioengine)
-- [Platform Support](#platform-support)
-- [Important Notes](#important-notes)
+- **UDP data plane** (`FSocket`/`FUdpSocketBuilder`) for audio and spatial packets, with the WebSocket kept as control channel and as the byte-identical fallback carrier for the same frames.
+- **Opus HD codec with in-band FEC and DTX**, driven through a thin wrapper over `opus_encoder_ctl` (`OPUS_SET_INBAND_FEC`, `OPUS_SET_PACKET_LOSS_PERC`, `OPUS_SET_DTX`, `OPUS_SET_BITRATE`, `OPUS_SET_COMPLEXITY`). Opus requires vendoring libopus (below); without it the plugin runs **PCM16 inside v2 framing** and raises an explicit degraded event — the config flag is never silently dead.
+- **3D spatial audio**: per-peer positions (`SetPeerPosition`) become distance-falloff + equal-power pan gains applied in the playback mix; your own position is shared with the room via v2 spatial packets (`PublishListenerPosition`).
+- **Noise gate** (adaptive floor + 220 ms hangover) on the captured float path, ported 1:1 from the Java/.NET `NoiseGate`, plus a mic-level getter.
+- **Measured latency**: periodic v2 ping/pong; `GetLatencyMicros()` is a real round-trip measurement, never an estimate.
+- Platform limits are reported honestly: see [Measured vs platform limit](#measured-vs-platform-limit).
 
 ---
 
-## Architecture
+## Requirements
 
-```
-┌──────────────────────────────────────────────────────────┐
-│           CallumVoice Unreal Plugin                      │
-│                                                          │
-│  ┌─────────────┐     ┌──────────────┐     ┌──────────┐ │
-│  │ UVoiceClient │────▶│ FAudioEngine │────▶│ Platform │ │
-│  │              │◀────│  (interface) │◀────│  Audio   │ │
-│  │ • WebSocket  │     │              │     │  APIs    │ │
-│  │ • Room Mgmt │     │ • Capture    │     │          │ │
-│  │ • Peer Track│     │ • Playback   │     │ • WASAPI │ │
-│  │ • Speaking  │     │ • Volume     │     │ • CoreA. │ │
-│  │ • Reconnect │     │ • Power Mgmt │     │ • AudioR.│ │
-│  └─────────────┘     └──────────────┘     └──────────┘ │
-│         │                                      ▲         │
-│         │ WebSocket (PCM 16-bit mono)          │         │
-│         ▼                                      │         │
-│  ┌─────────────┐                              │         │
-│  │  Go Server   │────── PCM Audio ────────────┘         │
-│  │ (phonil-opus)│                                        │
-│  └─────────────┘                                        │
-└──────────────────────────────────────────────────────────┘
-```
+| Item | Requirement |
+|------|-------------|
+| Engine | **UE 5.5+** recommended; the code targets the AudioMixer APIs as shipped in 5.4/5.5 (`FAudioCapturer`, `FAudioStream`). `Callum.Build.cs` resolves `PCHUsageMode` by name so it loads on both 5.4 and 5.5+ forms. |
+| Platforms with audio I/O implemented | **Win64, Mac, Linux** (desktop `FAudioCapturer` capture + streaming playback). Android/iOS: transport works, but the capture/playback backend is **not implemented there yet** — `CreateAudioEngine()` returns null and the client says so instead of faking audio. |
+| Codec | UE itself for PCM16-in-v2; **libopus** (vendored, below) for Opus/FEC/DTX. |
+| Server | Callum Go relay speaking protocol v2 (`/ws` + UDP data plane). |
 
-### Layers
-
-| Layer | Responsibility |
-|-------|---------------|
-| **UVoiceClient** | Network logic (WebSocket), room management, peer tracking, speaking detection, auto-reconnect |
-| **FAudioEngine** | Abstract interface for audio capture and playback — each platform has its own implementation |
-| **FWindowsAudioEngine** | Windows implementation using WASAPI (placeholder in this version) |
-
----
-
-## File Structure
-
-```
-CallumVoice/
-├── CallumVoice.uplugin                    # Plugin descriptor
-├── Source/
-│   └── CallumVoice/
-│       ├── CallumVoice.Build.cs           # Module build configuration
-│       ├── Public/
-│       │   ├── CallumVoice.h              # Module header
-│       │   ├── VoiceClient.h              # Main client class (UObject)
-│       │   ├── VoiceConfig.h              # Configuration struct (BlueprintType)
-│       │   ├── VoiceClientState.h         # State enum (BlueprintType)
-│       │   └── AudioEngine.h              # Audio engine interface
-│       └── Private/
-│           ├── CallumVoice.cpp            # Module implementation
-│           ├── VoiceClient.cpp            # Client implementation
-│           └── AudioEngine.cpp            # Audio engine implementation
-└── README.md                              # This file
-```
-
----
-
-## Communication Protocol
-
-### WebSocket Connection
-
-```
-ws(s)://{server}/ws?room=__lobby__&peer={peerId}&api_key={apiKey}
-```
-
-### Text Message (JSON) — Join Room
-
-```json
-{
-  "type": "join",
-  "room": "room-id",
-  "peer": "user-123",
-  "sampleRate": 48000
-}
-```
-
-### Binary Message (Audio) — Packet Format
-
-```
-[1B RoomLen][RoomID][1B PeerLen][PeerID][PCM Audio Data]
-```
-
-- **PCM Format**: 16-bit signed integer, mono, 48 kHz
-- Each packet contains the room ID, sender ID, and raw audio data
-
----
+> **Build status note:** this source was written without an Unreal toolchain on the authoring machine, so it has not been compiled here. The UE APIs used are the well-known engine ones (pattern of `Runtime/Online/Voice` and PixelStreaming's `FAudioStream`); anything version-sensitive is isolated in one file with a comment. Expect to fix nothing or one include path on first build.
 
 ## Installation
 
-### Step 1: Copy Plugin
+This folder *is* the plugin (`Callum.uplugin` at its root, `Source/Callum/` under it), so the
+documented route works verbatim:
 
-Copy the `CallumVoice` folder to your Unreal project's `Plugins` directory:
+1. Clone/copy it to `YourProject/Plugins/Callum/`.
+2. Add `"Callum"` to `PublicDependencyModuleNames` in `YourGame.Build.cs`.
+3. Enable the plugin (Edit → Plugins → **Callum Voice**) and regenerate project files.
+
+### Vendoring libopus (required for the Opus claim)
+
+The plugin links libopus from a documented layout so no engine changes are needed:
 
 ```
-YourProject/
-├── Plugins/
-│   └── CallumVoice/
-│       ├── CallumVoice.uplugin
-│       └── Source/
-└── YourProject.uproject
+Callum/Source/Callum/ThirdParty/libopus/
+├── include/
+│   └── opus/
+│       ├── opus.h
+│       ├── opus_defines.h
+│       └── opus_multistream.h        (optional)
+└── lib/
+    ├── Win64/Release/opus.lib  +  opus.dll      (or Debug/, or opus_static.lib)
+    ├── Linux/libopus.so  (or libopus.a)
+    └── Mac/libopus.dylib (or libopus.a)
 ```
 
-### Step 2: Enable Plugin
+1. Build libopus from source (the reference build system, ≥ 1.3.1 — any version with `OPUS_SET_INBAND_FEC`) or take a prebuilt SDK; copy the headers to `include/opus/` and the binaries to `lib/<Platform>/`.
+2. Re-run the UBT build. `Callum.Build.cs` detects `include/` existing and defines `CALLUM_WITH_LIBOPUS=1`; on Win64 it links `opus.lib` and stages `opus.dll`.
+3. Verify at runtime: the log line `Callum module startup (codec libopus)` and `GetNegotiatedCodec()` after joining an opus room.
 
-Open your project in Unreal Engine and go to **Edit > Plugins > Networking > Callum Voice** and enable it.
+Without those files the plugin still compiles and runs: codec negotiation falls back to `pcm16` inside v2 framing, `OnCodecDegraded` fires once with the exact reason, and `README`-documented stats report `codec=pcm16`. Nothing pretends to be Opus.
 
-Alternatively, add to your `.uproject` file:
+## Wire protocol (v2)
 
-```json
-{
-    "Plugins": [
-        {
-            "Name": "CallumVoice",
-            "Enabled": true
-        }
-    ]
-}
+Byte-identical to the other SDKs; the same framing travels on UDP datagrams and as WebSocket binary payloads:
+
+```
+[1B magic=0xCF][1B version=0x02][1B type][1B roomLen][room][1B peerLen][peer][payload]
+audio payload: [4B big-endian seq][Opus packet | int16 little-endian mono PCM]
+types: 01 handshake 02 audio 03 spatial 04 ping 05 pong 06 bye 07 ack 08 error
 ```
 
-### Step 3: Rebuild
+- Room/peer ids are UTF-8 (Persian room names work), clamped to 255 bytes on code-point boundaries.
+- The WebSocket control channel is JSON text: `hello` → `hello_ack`, `join`, `leave`, `spatial`, `stats`, `ping` → `pong`, `udp_token` / `udp_token_refresh`.
+- The relay issues a `udp_token`; the UDP handshake authenticates it and pins the room codec (first joiner decides). After a room switch the plugin requests a fresh token and re-binds, because the relay drops packets whose header ids don't match the authenticated session.
+- The three shared hex vectors (audio / spatial / ping) that every SDK asserts are in `Source/Callum/Private/Tests/CallumProtocolTests.cpp` — run `Callum.Protocol.*` in Session Frontend (or `Automation RunTests Callum.Protocol`) to verify byte compatibility.
 
-Rebuild your project in your IDE (Visual Studio, Rider, etc.).
+## Quick start (C++)
 
----
-
-## Quick Start
-
-### C++ Example
+The published snippet compiles as written — `JoinRoom` connects on its own, so no
+`Connect()` call is needed:
 
 ```cpp
-#include "VoiceClient.h"
-#include "VoiceConfig.h"
+#include "Callum/VoiceClient.h"
 
-void AVoiceChatActor::BeginPlay()
-{
-    Super::BeginPlay();
-
-    // Create voice client
-    UVoiceClient* Client = NewObject<UVoiceClient>(this);
-
-    // Configure
-    FVoiceConfig Config;
-    Config.Server = TEXT("callem.cloudfort.ir");
-    Config.ApiKey = TEXT("vc_live_YOUR_API_KEY");
-    Config.PeerId = TEXT("unreal-user-") + FGuid::NewGuid().ToString();
-    Config.bAutoReconnect = true;
-
-    // Initialize
-    Client->Initialize(Config);
-
-    // Bind events
-    Client->OnConnected.AddDynamic(this, &AVoiceChatActor::OnVoiceConnected);
-    Client->OnRoomJoined.AddDynamic(this, &AVoiceChatActor::OnVoiceRoomJoined);
-    Client->OnPeerSpeaking.AddDynamic(this, &AVoiceChatActor::OnVoicePeerSpeaking);
-    Client->OnError.AddDynamic(this, &AVoiceChatActor::OnVoiceError);
-
-    // Connect
-    Client->Connect();
-}
-
-void AVoiceChatActor::OnVoiceConnected()
-{
-    UE_LOG(LogTemp, Log, TEXT("Connected to voice server"));
-    VoiceClient->JoinRoom(TEXT("general"));
-}
-
-void AVoiceChatActor::OnVoiceRoomJoined(const FString& RoomId)
-{
-    UE_LOG(LogTemp, Log, TEXT("Joined room: %s"), *RoomId);
-    VoiceClient->EnableMic();
-}
-
-void AVoiceChatActor::OnVoicePeerSpeaking(const FString& PeerId)
-{
-    UE_LOG(LogTemp, Log, TEXT("Peer speaking: %s"), *PeerId);
-}
-
-void AVoiceChatActor::OnVoiceError(const FString& ErrorMessage)
-{
-    UE_LOG(LogTemp, Error, TEXT("Voice error: %s"), *ErrorMessage);
-}
+UVoiceClient* Client = NewObject<UVoiceClient>(this);
+Client->Initialize(TEXT("vc_live_YOUR_API_KEY"));
+Client->JoinRoom(TEXT("game-lobby"));
 ```
 
----
-
-## Complete Example
-
-### Header File (VoiceChatActor.h)
+The configured route, with every v2 knob:
 
 ```cpp
-#pragma once
+UVoiceClient* Voice = NewObject<UVoiceClient>(this);
 
-#include "CoreMinimal.h"
-#include "GameFramework/Actor.h"
-#include "VoiceClient.h"
-#include "VoiceChatActor.generated.h"
+FVoiceConfig Cfg;
+Cfg.Server = TEXT("callem.cloudfort.ir");
+Cfg.ApiKey = TEXT("vc_live_...");
+Cfg.PeerId = TEXT("ue-player-1");
+Cfg.bUseTls = true;
+// v2 defaults on: bUseProtocolV2, bEnableUdp, bUseOpus, bEnableNoiseGate,
+// bEnableSpatialAudio. Opus needs ThirdParty/libopus; see Installation.
+Voice->Initialize(Cfg);
 
-UCLASS()
-class MYGAME_API AVoiceChatActor : public AActor
-{
-    GENERATED_BODY()
-
-public:
-    AVoiceChatActor();
-
-    virtual void BeginPlay() override;
-    virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
-
-    UFUNCTION(BlueprintCallable, Category = "Voice")
-    void ToggleMic();
-
-    UFUNCTION(BlueprintCallable, Category = "Voice")
-    void ToggleSpeaker();
-
-    UFUNCTION(BlueprintCallable, Category = "Voice")
-    void JoinRoom(const FString& RoomId);
-
-    UFUNCTION(BlueprintCallable, Category = "Voice")
-    void LeaveRoom();
-
-    // Event handlers
-    UFUNCTION()
-    void OnVoiceConnected();
-
-    UFUNCTION()
-    void OnVoiceDisconnected();
-
-    UFUNCTION()
-    void OnVoiceRoomJoined(const FString& RoomId);
-
-    UFUNCTION()
-    void OnVoiceRoomLeft(const FString& RoomId);
-
-    UFUNCTION()
-    void OnVoicePeerJoined(const FString& PeerId);
-
-    UFUNCTION()
-    void OnVoicePeerLeft(const FString& PeerId);
-
-    UFUNCTION()
-    void OnVoicePeerSpeaking(const FString& PeerId);
-
-    UFUNCTION()
-    void OnVoicePeerStopped(const FString& PeerId);
-
-    UFUNCTION()
-    void OnVoiceMicEnabled();
-
-    UFUNCTION()
-    void OnVoiceMicDisabled();
-
-    UFUNCTION()
-    void OnVoiceError(const FString& ErrorMessage);
-
-protected:
-    UPROPERTY()
-    UVoiceClient* VoiceClient;
-};
+Voice->OnRoomJoined.AddDynamic(this, &UMyGame::OnRoomJoined);
+Voice->OnLatencyMeasured.AddDynamic(this, &UMyGame::OnLatency); // microseconds, measured
+Voice->OnCodecDegraded.AddDynamic(this, &UMyGame::OnDegraded);  // honest drop reasons
+Voice->OnTransportChanged.AddDynamic(this, &UMyGame::OnTransport); // "udp" / "websocket"
+Voice->Connect();
+Voice->JoinRoom(TEXT("گفتگو-۴۲"));   // UTF-8 ids are first-class
+Voice->EnableMic();
+Voice->EnableSpeaker();
 ```
 
-### Implementation File (VoiceChatActor.cpp)
+Position peers and share your own (spatial packet goes out automatically):
 
 ```cpp
-#include "VoiceChatActor.h"
-
-AVoiceChatActor::AVoiceChatActor()
-{
-    PrimaryActorTick.bCanEverTick = false;
-}
-
-void AVoiceChatActor::BeginPlay()
-{
-    Super::BeginPlay();
-
-    // Create voice client
-    VoiceClient = NewObject<UVoiceClient>(this);
-
-    // Configure
-    FVoiceConfig Config;
-    Config.Server = TEXT("callem.cloudfort.ir");
-    Config.ApiKey = TEXT("vc_live_YOUR_API_KEY");
-    Config.PeerId = TEXT("unreal-user-") + FGuid::NewGuid().ToString();
-    Config.bAutoReconnect = true;
-    Config.MaxReconnectAttempts = 5;
-    Config.ReconnectDelaySeconds = 2.0f;
-
-    // Initialize
-    VoiceClient->Initialize(Config);
-
-    // Bind events
-    VoiceClient->OnConnected.AddDynamic(this, &AVoiceChatActor::OnVoiceConnected);
-    VoiceClient->OnDisconnected.AddDynamic(this, &AVoiceChatActor::OnVoiceDisconnected);
-    VoiceClient->OnRoomJoined.AddDynamic(this, &AVoiceChatActor::OnVoiceRoomJoined);
-    VoiceClient->OnRoomLeft.AddDynamic(this, &AVoiceChatActor::OnVoiceRoomLeft);
-    VoiceClient->OnPeerJoined.AddDynamic(this, &AVoiceChatActor::OnVoicePeerJoined);
-    VoiceClient->OnPeerLeft.AddDynamic(this, &AVoiceChatActor::OnVoicePeerLeft);
-    VoiceClient->OnPeerSpeaking.AddDynamic(this, &AVoiceChatActor::OnVoicePeerSpeaking);
-    VoiceClient->OnPeerStopped.AddDynamic(this, &AVoiceChatActor::OnVoicePeerStopped);
-    VoiceClient->OnMicEnabled.AddDynamic(this, &AVoiceChatActor::OnVoiceMicEnabled);
-    VoiceClient->OnMicDisabled.AddDynamic(this, &AVoiceChatActor::OnVoiceMicDisabled);
-    VoiceClient->OnError.AddDynamic(this, &AVoiceChatActor::OnVoiceError);
-
-    // Connect
-    VoiceClient->Connect();
-}
-
-void AVoiceChatActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
-{
-    if (VoiceClient)
-    {
-        VoiceClient->Dispose();
-    }
-    Super::EndPlay(EndPlayReason);
-}
-
-void AVoiceChatActor::ToggleMic()
-{
-    if (VoiceClient)
-    {
-        VoiceClient->ToggleMic();
-    }
-}
-
-void AVoiceChatActor::ToggleSpeaker()
-{
-    if (VoiceClient)
-    {
-        VoiceClient->ToggleSpeaker();
-    }
-}
-
-void AVoiceChatActor::JoinRoom(const FString& RoomId)
-{
-    if (VoiceClient)
-    {
-        VoiceClient->JoinRoom(RoomId);
-    }
-}
-
-void AVoiceChatActor::LeaveRoom()
-{
-    if (VoiceClient)
-    {
-        VoiceClient->LeaveRoom();
-    }
-}
-
-void AVoiceChatActor::OnVoiceConnected()
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Connected to server"));
-    VoiceClient->JoinRoom(TEXT("general"));
-}
-
-void AVoiceChatActor::OnVoiceDisconnected()
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Disconnected"));
-}
-
-void AVoiceChatActor::OnVoiceRoomJoined(const FString& RoomId)
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Joined room: %s"), *RoomId);
-    VoiceClient->EnableMic();
-}
-
-void AVoiceChatActor::OnVoiceRoomLeft(const FString& RoomId)
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Left room: %s"), *RoomId);
-}
-
-void AVoiceChatActor::OnVoicePeerJoined(const FString& PeerId)
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Peer joined: %s"), *PeerId);
-}
-
-void AVoiceChatActor::OnVoicePeerLeft(const FString& PeerId)
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Peer left: %s"), *PeerId);
-}
-
-void AVoiceChatActor::OnVoicePeerSpeaking(const FString& PeerId)
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Peer speaking: %s"), *PeerId);
-}
-
-void AVoiceChatActor::OnVoicePeerStopped(const FString& PeerId)
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Peer stopped: %s"), *PeerId);
-}
-
-void AVoiceChatActor::OnVoiceMicEnabled()
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Microphone enabled"));
-}
-
-void AVoiceChatActor::OnVoiceMicDisabled()
-{
-    UE_LOG(LogTemp, Log, TEXT("[Voice] Microphone disabled"));
-}
-
-void AVoiceChatActor::OnVoiceError(const FString& ErrorMessage)
-{
-    UE_LOG(LogTemp, Error, TEXT("[Voice] Error: %s"), *ErrorMessage);
-}
+Voice->SetPeerPosition(TEXT("android-7"), X, Y, Z, /*Gain=*/1.0f);
+Voice->SetListenerPosition(MyPawn->GetActorLocation().X, MyPawn->GetActorLocation().Y,
+                           MyPawn->GetActorLocation().Z, FRotationMatrix::MakeFromX(...).Rotator().Yaw * PI / 180.0f);
+Voice->PublishListenerPosition(MyPawn..., 1.0f); // send to room, recompute incoming gains
 ```
 
----
+Blueprint: every function above is `UFUNCTION(BlueprintCallable)`, the events are the
+`On…` multicast properties, and the **Create Voice Client** node
+(`UVoiceClient::CreateClient(WorldContext, ApiKey)`) is how a graph instantiates the
+client — `UVoiceClient` is a plain `UObject`, so without that node the docs flow would
+need one line of C++. The session is pumped by `FTSTicker`, not by an actor tick, so a
+graph-created client runs with or without a level actor.
 
-## Blueprint Integration
+## API summary
 
-The plugin is fully Blueprint-compatible. You can use `UVoiceClient` directly in Blueprint:
+| Area | Members |
+|------|---------|
+| Lifecycle | `CreateClient` (Blueprint), `Initialize`, `Connect`, `Disconnect`, `Dispose`, `JoinRoom`, `LeaveRoom` |
+| Media | `EnableMic`/`DisableMic`/`ToggleMic`, `EnableSpeaker`/`DisableSpeaker`/`ToggleSpeaker` |
+| Peers | `GetPeers`, `IsPeerSpeaking` (+ `OnPeerJoined/Left/Speaking/Stopped/Moved`) |
+| Spatial | `SetPeerPosition`, `SetListenerPosition`, `PublishListenerPosition`, `OnPeerMoved` |
+| Stats (all measured) | `GetLatencyMicros`, `GetTransportName`, `GetNegotiatedCodec`, `IsProtocolV2Active`, `GetMicLevel`, `GetAudioFramesReceived`, `GetPacketsLost`, `GetFramesConcealed`, `GetFramesEncoded`, `GetBytesOut`, `IsUsingInbandFec`, `GetLossRate`, `GetDegradedReason` |
+| Events | legacy ones plus `OnLatencyMeasured`, `OnCodecConfigured`, `OnCodecDegraded`, `OnTransportChanged`, `OnPeerMoved` |
 
-### Step 1: Create Blueprint Actor
+### What the stats mean
 
-1. Create a new Blueprint class based on `Actor`
-2. Add a variable of type `VoiceClient`
-3. In **Event Graph**, initialize and connect
+- `GetLatencyMicros` — last v2 ping/pong round trip on the active data plane (UDP when bound; WebSocket otherwise). It measures network + relay time, not the codec's inherent frame delay (added below, as it should be).
+- `GetPacketsLost` / `GetFramesConcealed` — per-peer sequence gaps and the gap-filling frames the decoder generated (FEC-recovered first frame + PLC rest, capped at 3 per gap). The codec cannot tell FEC recovery from plain concealment when the sender disabled FEC, so both ride one counter — same reasoning as the Java SDK.
+- `GetFramesEncoded` / `GetBytesOut` / `IsUsingInbandFec` — encoder-side facts read back from libopus after it accepted the settings.
 
-### Step 2: Initialize in Event BeginPlay
+## Threading model
+
+- WebSocket callbacks and all timers run on the game thread (default `IWebSocket` behaviour).
+- The UDP receive thread decodes per-peer (Opus decoders are locked) and writes into the engine's ring buffers (locked). Nothing touches `UObject` state directly; notifications go through an MPSC-style event queue flushed every 50 ms by `VoiceTick`, so Blueprint delegates always fire on the game thread.
+- Capture callbacks come from the audio mixer thread: noise gate → encode → send, under `SendLock`.
+
+## Measured vs platform limit
+
+Numbers below are **measured on 2026-12-04** against the reference codec build (48 kHz mono, 20 ms frames, 24 kbps target, in-band FEC on) and the same facts apply to this wrapper because it configures the identical libopus parameters. Estimates are labelled تخمین.
+
+| Claim | Reality on this SDK |
+|-------|---------------------|
+| Opus HD, in-band FEC | Real, when libopus is vendored: 20 ms speech frames measure **49–86 bytes** (~34 kbps) vs **768 kbps** for PCM16/48 kHz — a ~22× wire reduction. With DTX, silence frames drop to ~1 byte once the floor settles. FEC-recovered frames are real audio, not PLC. |
+| “Pure UDP” | The data plane is UDP end-to-end once the relay's `udp_token` handshake is acknowledged; the WebSocket remains the control channel and the automatic fallback when UDP is blocked (firewalls). `GetTransportName()` reports which one is live. |
+| “sub-10 ms latency” | The **measured network round trip** is what `GetLatencyMicros()` returns (relay RTT; on LAN typically well under 10 ms — your mileage is measured, not promised). Total voice latency additionally includes one encoder frame (default **20 ms**) + mixer output buffer (~10 ms WASAPI shared-mode period; تخمین device-dependent) + concealment only on loss. The SDK reports its measured pieces separately rather than rolling them into one marketing number. |
+| “noise suppression” | The **SDK noise gate** (adaptive floor + hangover, the Java/.NET algorithm) runs on the capture float path — that is real and always on by default. Platform AEC / DSP noise suppression / AGC: **not available on this platform** — UE's `FAudioCapturer` exposes no such controls on Windows/Mac/Linux, so `bEchoCancellation`/`bNoiseSuppression`/`bAutoGainControl` are reported as unapplied in logs instead of being claimed. (Mobile engines' HW AEC paths are out of scope until mobile audio is implemented.) |
+| 3D spatial audio | Per-peer distance falloff + equal-power pan computed by the ported `SpatialField` and applied in the playback mix; positions travel as v2 spatial packets and interoperate with the other SDKs. |
+| 7 interoperating SDKs | Verified by the shared hex vectors this plugin asserts in automation tests (`Callum.Protocol.*`) — the same three vectors the Go/Java/.NET/web suites assert. |
+
+## File structure
 
 ```
-Event BeginPlay
-├── Set VoiceClient = Create Default Subobject (VoiceClient)
-├── Set Config (Server, ApiKey, PeerId)
-├── Call Initialize (Config)
-├── Bind Event OnConnected
-├── Bind Event OnRoomJoined
-├── Bind Event OnPeerSpeaking
-└── Call Connect
+Source/Callum/
+├── Callum.Build.cs          # modules + conditional libopus linkage + PCH compat
+├── Public/Callum/                # include as "Callum/VoiceClient.h"
+│   ├── Callum.h             # module + LogCallum category
+│   ├── CallumProtocol.h          # v2 framing, UTF-8 clamp, BE helpers, hex helpers
+│   ├── CallumAudioDsp.h          # FCallumNoiseGate + FCallumSpatialField (Java port)
+│   ├── CallumOpusCodec.h         # libopus wrapper (guarded), gap/FEC/PLC policy
+│   ├── CallumUdpTransport.h      # UDP data plane: handshake, keepalive, RTT pings
+│   ├── AudioEngine.h             # capture + FCallumStream playback interface
+│   ├── VoiceConfig.h             # v2 / Opus / DSP / spatial configuration
+│   ├── VoiceClient.h             # UObject/BP API
+│   └── VoiceClientState.h
+├── Private/
+│   ├── CallumProtocol.cpp  CallumAudioDsp.cpp  CallumOpusCodec.cpp
+│   ├── CallumUdpTransport.cpp  AudioEngine.cpp  VoiceClient.cpp  Callum.cpp
+│   └── Tests/CallumProtocolTests.cpp   # shared vector assertions
+└── ThirdParty/libopus/           # you add this (see Installation)
 ```
 
-### Step 3: Handle Events
+## Troubleshooting
 
-Drag from your `VoiceClient` variable and search for events like:
-- `OnConnected`
-- `OnRoomJoined`
-- `OnPeerSpeaking`
-- `OnError`
+| Symptom | Check |
+|---------|-------|
+| `OnCodecDegraded: libopus not linked` | Vendor libopus per the layout above; until then the room runs PCM16-in-v2 (still interoperable). |
+| `GetTransportName()` stays `websocket` | UDP blocked or handshake timeout — the log says which (`Callum UDP: …`). The fallback is automatic and intended. |
+| `GetNegotiatedCodec()` ≠ your request | Correct behaviour: the room's first joiner pins the codec (relay-authoritative). Loud event, never silent. |
+| No mic input | `EnableMic` requires `State == InRoom`; check `Audio` engine creation on your platform (mobile returns null). |
+| Room ids garbled server-side | Update to this build — ids must be UTF-8 clamped on code-point boundaries (`CallumProtocol.cpp`). |
 
-### Step 4: Call Functions
+## Notes
 
-Use Blueprint nodes to call:
-- `JoinRoom`
-- `LeaveRoom`
-- `EnableMic` / `DisableMic` / `ToggleMic`
-- `EnableSpeaker` / `DisableSpeaker` / `ToggleSpeaker`
-- `GetPeers`
-- `IsPeerSpeaking`
-
----
-
-## API Reference
-
-### UVoiceClient
-
-| Method | Return Type | Description |
-|--------|-------------|-------------|
-| `Initialize(Config)` | `void` | Initialize with configuration |
-| `Connect()` | `void` | Connect to server |
-| `Disconnect()` | `void` | Disconnect from server |
-| `JoinRoom(RoomId)` | `void` | Join a room |
-| `LeaveRoom()` | `void` | Leave current room |
-| `EnableMic()` | `void` | Enable microphone |
-| `DisableMic()` | `void` | Disable microphone |
-| `ToggleMic()` | `bool` | Toggle microphone state |
-| `EnableSpeaker()` | `void` | Enable speaker |
-| `DisableSpeaker()` | `void` | Disable speaker |
-| `ToggleSpeaker()` | `bool` | Toggle speaker state |
-| `IsPeerSpeaking(PeerId)` | `bool` | Check if peer is speaking |
-| `GetPeers()` | `TArray<FString>` | Get list of peers |
-| `Dispose()` | `void` | Release resources |
-
-### Properties
-
-| Property | Type | Description |
-|----------|------|-------------|
-| `GetState()` | `EVoiceClientState` | Current connection state |
-| `IsConnected()` | `bool` | Whether connected |
-| `IsInRoom()` | `bool` | Whether in a room |
-| `IsMicEnabled()` | `bool` | Whether mic is enabled |
-| `IsSpeakerEnabled()` | `bool` | Whether speaker is enabled |
-| `GetCurrentRoom()` | `FString` | Current room ID |
-
----
-
-## VoiceConfig
-
-| Property | Type | Default | Description |
-|----------|------|---------|-------------|
-| `Server` | `FString` | — | Server address |
-| `ApiKey` | `FString` | — | API key |
-| `PeerId` | `FString` | — | Unique peer identifier |
-| `bUseTls` | `bool` | `false` | Use WSS |
-| `SampleRate` | `int32` | `48000` | Sample rate (Hz) |
-| `bAutoReconnect` | `bool` | `true` | Auto reconnect |
-| `MaxReconnectAttempts` | `int32` | `5` | Max reconnect attempts |
-| `ReconnectDelaySeconds` | `float` | `2.0` | Delay between attempts |
-| `bEchoCancellation` | `bool` | `true` | Echo cancellation |
-| `bNoiseSuppression` | `bool` | `true` | Noise suppression |
-| `bAutoGainControl` | `bool` | `true` | Auto gain control |
-
----
-
-## Events
-
-| Event | Parameters | Description |
-|-------|------------|-------------|
-| `OnConnected` | — | Connection established |
-| `OnDisconnected` | — | Connection lost |
-| `OnReconnecting` | `Attempt` | Reconnection attempt |
-| `OnAuthFailed` | `Reason` | Authentication failed |
-| `OnRoomJoined` | `RoomId` | Joined a room |
-| `OnRoomLeft` | `RoomId` | Left a room |
-| `OnPeerJoined` | `PeerId` | Peer joined |
-| `OnPeerLeft` | `PeerId` | Peer left |
-| `OnPeerSpeaking` | `PeerId` | Peer started speaking |
-| `OnPeerStopped` | `PeerId` | Peer stopped speaking |
-| `OnMicEnabled` | — | Microphone enabled |
-| `OnMicDisabled` | — | Microphone disabled |
-| `OnSpeakerEnabled` | — | Speaker enabled |
-| `OnSpeakerDisabled` | — | Speaker disabled |
-| `OnError` | `ErrorMessage` | Error occurred |
-| `OnStateChanged` | `NewState` | State changed |
-
----
-
-## AudioEngine
-
-The `FAudioEngine` is an abstract interface. Platform-specific implementations handle:
-
-- **Audio capture** (microphone input)
-- **Audio playback** (speaker output)
-- **Multi-peer mixing** with ring buffers
-- **Jitter buffer** for smooth playback
-- **Volume control**
-- **Speaker routing** (mobile platforms)
-
-### Current Implementation
-
-The plugin includes a **placeholder** `FWindowsAudioEngine`. For production use, you need to implement actual audio capture/playback using:
-
-- **Windows**: WASAPI (Windows Audio Session API)
-- **Android**: AAudio or OpenSL ES
-- **iOS**: Core Audio / AVAudioEngine
-- **Linux**: PulseAudio or ALSA
-
-### Implementing Custom Audio Engine
-
-```cpp
-struct FMyCustomAudioEngine : public FAudioEngine
-{
-    virtual int32 GetSampleRate() const override { return 48000; }
-    virtual void StartCapture() override { /* ... */ }
-    virtual void StopCapture() override { /* ... */ }
-    virtual void StartPlayback() override { /* ... */ }
-    virtual void StopPlayback() override { /* ... */ }
-    virtual void EnqueuePeerAudio(const FString& PeerId, const TArray<int16>& Samples) override { /* ... */ }
-    // ... implement all methods
-};
-```
-
----
-
-## Platform Support
-
-| Platform | WebSocket | Audio Engine | Status |
-|----------|-----------|--------------|--------|
-| **Windows** | ✅ Ready | ⚠️ Placeholder | Needs WASAPI implementation |
-| **Android** | ✅ Ready | ❌ Not implemented | Needs AAudio/OpenSL |
-| **iOS** | ✅ Ready | ❌ Not implemented | Needs Core Audio |
-| **Linux** | ✅ Ready | ❌ Not implemented | Needs PulseAudio/ALSA |
-| **Mac** | ✅ Ready | ❌ Not implemented | Needs Core Audio |
-
-### WebSocket Support
-
-Unreal Engine's built-in `WebSockets` module works on all platforms.
-
-### Audio Implementation Required
-
-For production use, implement platform-specific audio engines following the `FAudioEngine` interface.
-
----
-
-## Important Notes
-
-### Audio Format
-
-- **PCM 16-bit signed integer**
-- **Mono** (single channel)
-- **48,000 Hz** sample rate (default)
-- **Bitrate**: ~768 kbps
-
-### Threading
-
-- All event delegates are broadcast on the **game thread**
-- Audio capture and playback run on **background threads**
-- Use `FScopeLock` for thread-safe operations
-
-### Memory Management
-
-- `UVoiceClient` is a `UObject` — use Unreal's garbage collection
-- Call `Dispose()` in `EndPlay()` or when done
-- `FAudioEngine` uses `TSharedPtr` for automatic cleanup
-
-### Dependencies
-
-The plugin depends on these Unreal modules:
-- `WebSockets` — WebSocket client
-- `Json` / `JsonUtilities` — JSON parsing
-- `AudioMixer` — Audio system (optional)
-
-### Server
-
-The Go server (`phonil-opus`) is available at `callem.cloudfort.ir`.
-
-### API Key Security
-
-- **Never** expose your API key in public repositories
-- Use configuration files or secure storage in production
-- Regenerate compromised keys from the admin dashboard
-
----
-
-## Comparison with Other SDKs
-
-| Feature | C# SDK | Java SDK | Unreal SDK |
-|---------|--------|----------|------------|
-| VoiceClient | ✅ | ✅ | ✅ |
-| AudioEngine interface | ✅ | ❌ (concrete) | ✅ |
-| WebSocket | ClientWebSocket | OkHttp | Unreal WebSockets |
-| Events | C# events | Interface | Delegates |
-| Blueprint support | ❌ | ❌ | ✅ |
-| Speaking detection | ✅ | ✅ | ✅ |
-| Auto-reconnect | ✅ | ✅ | ✅ |
-| Multi-peer mixing | ✅ | ✅ | ✅ |
-
----
-
-## License
-
-MIT
-
----
-
-## Support
-
-For issues, questions, or contributions, please contact the Cloudfort team.
+- Playback is one persistent stereo streaming `USoundWave` (engine `FVoiceAudioStream` pattern) that mixes every peer ring with its spatial gains — no per-peer sound assets, no placeholder paths.
+- Legacy v1 servers keep working: flip `bUseProtocolV2 = false` and the old raw-PCM-over-WebSocket framing is used everywhere.

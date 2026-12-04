@@ -1,22 +1,22 @@
 {
 	"FileVersion": 3,
 	"Version": 1,
-	"VersionName": "0.0.1",
+	"VersionName": "0.0.3",
 	"FriendlyName": "Callum Voice",
 	"Description": "Real-time voice chat SDK for Unreal Engine",
 	"Category": "Networking",
 	"CreatedBy": "Cloudfort",
 	"CreatedByURL": "https://cloudfort.ir",
-	"DocsURL": "",
+	"DocsURL": "https://cloudfort.ir/docs/unreal",
 	"MarketplaceURL": "",
 	"SupportURL": "",
 	"CanContainContent": false,
 	"IsBetaVersion": false,
 	"IsExperimentalVersion": false,
-	"Installed": true,
+	"Installed": false,
 	"Modules": [
 		{
-			"Name": "CallumVoice",
+			"Name": "Callum",
 			"Type": "Runtime",
 			"LoadingPhase": "Default",
 			"WhitelistPlatforms": [ "Win64", "Linux", "Mac", "Android", "IOS" ]

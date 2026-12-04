@@ -1,0 +1,405 @@
+// Copyright Cloudfort. All Rights Reserved.
+
+#include "Callum/CallumUdpTransport.h"
+#include "Callum/Callum.h"
+
+#include "SocketSubsystem.h"
+#include "UdpSocketBuilder.h"
+#include "Interfaces/IPv4/IPv4SocketAddress.h"
+#include "Misc/DateTime.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+#include "Dom/JsonObject.h"
+
+// ── receive thread ───────────────────────────────────────────────────────────
+
+class FCallumUdpReceiveThread : public FRunnable
+{
+public:
+	explicit FCallumUdpReceiveThread(FCallumUdpChannel* InChannel) : Channel(InChannel) {}
+
+	virtual uint32 Run() override
+	{
+		ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+		if (!Sockets)
+		{
+			return 0;
+		}
+
+		uint8 Buffer[FCallumUdpChannel::MaxDatagramBytes];
+		TSharedPtr<FInternetAddr> Source = Sockets->CreateInternetAddr();
+		double LastKeepalive = 0.0;
+
+		while (Channel->bRunning.load())
+		{
+			int32 BytesRead = 0;
+			bool bTimedOut = false;
+			const bool bOk = Channel->Socket->RecvFrom(Buffer, sizeof(Buffer), BytesRead, *Source, 100, &bTimedOut);
+
+			if (bOk && BytesRead > 0)
+			{
+				Channel->HandleDatagram(Buffer, BytesRead);
+			}
+			else if (!bOk && !bTimedOut)
+			{
+				// A closed socket (Stop() from the game thread) surfaces here.
+				break;
+			}
+
+			if (bTimedOut || BytesRead == 0)
+			{
+				const double Now = FPlatformTime::Seconds();
+				if (!Channel->bBound.load() && Now > Channel->HandshakeDeadline)
+				{
+					if (FCallumUdpListener* L = Channel->Listener)
+					{
+						L->OnUdpFailed(TEXT("udp handshake timed out; the relay never acknowledged the token"));
+					}
+					return 0;
+				}
+
+				// The relay expires idle UDP sessions at 30 s; a 10 s keepalive doubles
+				// as the latency probe, matching the Java channel's cadence (UdpDataChannel.java).
+				if (Channel->bBound.load() && Now - LastKeepalive > 10.0)
+				{
+					LastKeepalive = Now;
+					Channel->SendPing();
+				}
+			}
+		}
+		return 0;
+	}
+
+private:
+	FCallumUdpChannel* Channel;
+};
+
+// ── channel ──────────────────────────────────────────────────────────────────
+
+FCallumUdpChannel::FCallumUdpChannel() = default;
+
+FCallumUdpChannel::~FCallumUdpChannel()
+{
+	Stop();
+}
+
+static TSharedPtr<FInternetAddr> ResolveEndpoint(const FString& Host, int32 Port, FString& OutError)
+{
+	ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	if (!Sockets)
+	{
+		OutError = TEXT("no socket subsystem");
+		return nullptr;
+	}
+
+	TSharedPtr<FInternetAddr> Addr = Sockets->CreateInternetAddr();
+	bool bValid = false;
+	Addr->SetIp(*Host, bValid);
+	if (!bValid)
+	{
+		// Not a literal IPv4: resolve the A record, the same way the Go relay's
+		// clients do. GetHostByName returns 0.0.0.0 on failure. UTF-8, not
+		// TCHAR_TO_ANSI: an idn-style host must not be lossy-folded.
+		const FTCHARToUTF8 HostUtf8(*Host);
+		Addr = Sockets->GetHostByName(HostUtf8.GetData());
+		if (!Addr.IsValid() || Addr->ToString(true).StartsWith(TEXT("0.0.0.0")))
+		{
+			OutError = FString::Printf(TEXT("dns: no A record for %s"), *Host);
+			return nullptr;
+		}
+	}
+	Addr->SetPort(Port);
+	return Addr;
+}
+
+bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpHandshake& Handshake,
+	float HandshakeTimeoutSeconds, FCallumUdpListener* InListener)
+{
+	Stop();
+	Listener = InListener;
+	RoomId = Handshake.RoomId;
+	PeerId = Handshake.PeerId;
+
+	FString Error;
+	RemoteAddr = ResolveEndpoint(Host, Port, Error);
+	if (!RemoteAddr.IsValid())
+	{
+		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: %s"), *Error);
+		if (Listener)
+		{
+			Listener->OnUdpFailed(Error);
+		}
+		return false;
+	}
+
+	ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+	// The buffer is sized for bursts; a dropped datagram is a concealed frame,
+	// and the relay's own socket is 256 KB.
+	Socket = FUdpSocketBuilder(TEXT("CallumUdp"))
+		.WithReceiveBufferSize(256 * 1024)
+		.Build();
+	if (!Socket)
+	{
+		Error = TEXT("could not bind a UDP socket");
+		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: %s"), *Error);
+		if (Listener)
+		{
+			Listener->OnUdpFailed(Error);
+		}
+		return false;
+	}
+
+	// The handshake authenticates the udp_token the relay issued on the
+	// WebSocket control channel; the relay drops any later packet whose ids do
+	// not match this authenticated session (udp_v2.go relayUDPData).
+	TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+	Root->SetStringField(TEXT("token"), Handshake.Token);
+	Root->SetStringField(TEXT("room"), Handshake.RoomId);
+	Root->SetStringField(TEXT("peer"), Handshake.PeerId);
+	Root->SetNumberField(TEXT("proto"), 2);
+	Root->SetStringField(TEXT("codec"), Handshake.Codec);
+	Root->SetNumberField(TEXT("frame_ms"), Handshake.FrameMs);
+	Root->SetBoolField(TEXT("spatial"), Handshake.bSpatial);
+	Root->SetNumberField(TEXT("bitrate_bps"), Handshake.BitrateBps);
+	Root->SetNumberField(TEXT("client_ts_ns"), (double)FCallumProtocol::UnixTimeNanos());
+
+	FString Json;
+	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
+	FJsonSerializer::Serialize(Root, Writer);
+
+	const TArray<uint8> Packet = FCallumProtocol::EncodeHandshake(RoomId, PeerId, Json);
+	if (!Socket->SendTo(Packet.GetData(), Packet.Num(), *RemoteAddr))
+	{
+		const int32 Err = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM) ?
+			ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->GetLastSocketError() : 0;
+		Error = FString::Printf(TEXT("handshake send failed (socket error %d)"), Err);
+		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: %s"), *Error);
+		Sockets->DestroySocket(Socket);
+		Socket = nullptr;
+		if (Listener)
+		{
+			Listener->OnUdpFailed(Error);
+		}
+		return false;
+	}
+	FPlatformAtomics::InterlockedAdd(&BytesSent, (int64)Packet.Num());
+
+	HandshakeDeadline = (float)(FPlatformTime::Seconds() + FMath::Max(1.0, (double)HandshakeTimeoutSeconds));
+	bRunning = true;
+	ReceiveThread = FRunnableThread::Create(new FCallumUdpReceiveThread(this), TEXT("CallumUdpRx"), 128 * 1024, TPri_Normal);
+	if (!ReceiveThread)
+	{
+		bRunning = false;
+		Error = TEXT("could not start the UDP receive thread");
+		Sockets->DestroySocket(Socket);
+		Socket = nullptr;
+		if (Listener)
+		{
+			Listener->OnUdpFailed(Error);
+		}
+		return false;
+	}
+
+	UE_LOG(LogCallum, Log, TEXT("Callum UDP: handshake sent to %s:%d for room %s"), *Host, Port, *RoomId);
+	return true;
+}
+
+void FCallumUdpChannel::Stop()
+{
+	if (bRunning.load())
+	{
+		SendBye(); // best effort, like the Java channel's close()
+		bRunning = false;
+	}
+
+	if (ReceiveThread)
+	{
+		// Close wakes the blocked RecvFrom; Wait() joins a thread that already
+		// returned on its own.
+		if (Socket)
+		{
+			Socket->Close();
+		}
+		ReceiveThread->Wait();
+		delete ReceiveThread;
+		ReceiveThread = nullptr;
+	}
+
+	if (Socket)
+	{
+		if (ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM))
+		{
+			Sockets->DestroySocket(Socket);
+		}
+		Socket = nullptr;
+	}
+	bBound = false;
+	Listener = nullptr;
+}
+
+bool FCallumUdpChannel::SendPing()
+{
+	// 8-byte big-endian client_ts_ns; the relay answers with a pong echoing
+	// client_ts_ns + server_ts_ns. The 16-byte form is accepted on send too.
+	const int64 Ts = FCallumProtocol::UnixTimeNanos();
+	uint8 Payload[8];
+	FCallumProtocol::WriteBE64(Payload, Ts);
+	const TArray<uint8> Packet = FCallumProtocol::Encode(FCallumProtocol::TypePing, RoomId, PeerId, Payload, UE_ARRAY_COUNT(Payload));
+	if (Socket && RemoteAddr.IsValid())
+	{
+		int32 Sent = 0;
+		if (Socket->SendTo(Packet.GetData(), Packet.Num(), Sent, *RemoteAddr))
+		{
+			FPlatformAtomics::InterlockedAdd(&BytesSent, (int64)Sent);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool FCallumUdpChannel::SendAudio(uint32 Seq, const uint8* Frame, int32 FrameLen)
+{
+	const TArray<uint8> Packet = FCallumProtocol::EncodeAudio(RoomId, PeerId, Seq, Frame, FrameLen);
+	if (Socket && bBound.load() && RemoteAddr.IsValid())
+	{
+		int32 Sent = 0;
+		if (Socket->SendTo(Packet.GetData(), Packet.Num(), Sent, *RemoteAddr))
+		{
+			FPlatformAtomics::InterlockedAdd(&BytesSent, (int64)Sent);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool FCallumUdpChannel::SendSpatial(const FString& Json)
+{
+	const TArray<uint8> Packet = FCallumProtocol::EncodeSpatial(RoomId, PeerId, Json);
+	if (Socket && bBound.load() && RemoteAddr.IsValid())
+	{
+		int32 Sent = 0;
+		if (Socket->SendTo(Packet.GetData(), Packet.Num(), Sent, *RemoteAddr))
+		{
+			FPlatformAtomics::InterlockedAdd(&BytesSent, (int64)Sent);
+			return true;
+		}
+	}
+	return false;
+}
+
+bool FCallumUdpChannel::SendBye()
+{
+	const TArray<uint8> Packet = FCallumProtocol::EncodeBye(RoomId, PeerId);
+	if (Socket && RemoteAddr.IsValid())
+	{
+		int32 Sent = 0;
+		return Socket->SendTo(Packet.GetData(), Packet.Num(), Sent, *RemoteAddr);
+	}
+	return false;
+}
+
+void FCallumUdpChannel::HandleDatagram(const uint8* Data, int32 Len)
+{
+	FCallumPacket Packet;
+	if (!FCallumProtocol::TryDecode(Data, Len, Packet))
+	{
+		return; // Not v2 on UDP — nothing legitimate produces that here.
+	}
+	// The ack/error for our own handshake and our pongs carry our peer id; only
+	// media frames are skipped when they come back addressed to us.
+	if ((Packet.Type == FCallumProtocol::TypeAudio || Packet.Type == FCallumProtocol::TypeSpatial)
+		&& Packet.PeerId == PeerId)
+	{
+		return;
+	}
+
+	FCallumUdpListener* L = Listener;
+	switch (Packet.Type)
+	{
+	case FCallumProtocol::TypeAck:
+	{
+		// The ack payload is the JSON the relay wrote; ids were consumed already.
+		TArray<ANSICHAR> Ansi;
+		Ansi.Append((const ANSICHAR*)Packet.Payload.GetData(), Packet.Payload.Num());
+		Ansi.Add('\0');
+		const FString Json = FString(UTF8_TO_TCHAR(Ansi.GetData()));
+
+		TSharedPtr<FJsonObject> Root;
+		TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Json);
+		FString Codec;
+		bool bSpatial = false;
+		if (FJsonSerializer::Deserialize(Reader, Root) && Root.IsValid())
+		{
+			Root->TryGetStringField(TEXT("codec"), Codec);
+			Root->TryGetBoolField(TEXT("spatial"), bSpatial);
+		}
+		bBound = true;
+		UE_LOG(LogCallum, Log, TEXT("Callum UDP: session acknowledged, room codec %s"), *Codec);
+		if (L)
+		{
+			L->OnUdpAcknowledged(Codec.IsEmpty() ? FString(FCallumProtocol::CodecOpus) : Codec, bSpatial);
+		}
+		break;
+	}
+
+	case FCallumProtocol::TypeAudio:
+	{
+		uint32 Seq = 0;
+		if (!FCallumProtocol::ReadAudioSeq(Packet.Payload, Seq))
+		{
+			break;
+		}
+		TArray<uint8> Frame;
+		FCallumProtocol::GetAudioFrame(Packet.Payload, Frame);
+		if (L)
+		{
+			L->OnUdpAudio(Packet.PeerId, Seq, Frame);
+		}
+		break;
+	}
+
+	case FCallumProtocol::TypeSpatial:
+	{
+		TArray<ANSICHAR> Ansi;
+		Ansi.Append((const ANSICHAR*)Packet.Payload.GetData(), Packet.Payload.Num());
+		Ansi.Add('\0');
+		if (L)
+		{
+			L->OnUdpSpatial(Packet.PeerId, FString(UTF8_TO_TCHAR(Ansi.GetData())));
+		}
+		break;
+	}
+
+	case FCallumProtocol::TypePong:
+	{
+		const int64 ClientTs = FCallumProtocol::ReadTsNs(Packet.Payload, 0);
+		if (ClientTs > 0)
+		{
+			const int64 Rtt = FCallumProtocol::UnixTimeNanos() - ClientTs;
+			FPlatformAtomics::AtomicSet(&RttNanos, Rtt);
+			if (L)
+			{
+				L->OnUdpRoundTrip(Rtt);
+			}
+		}
+		break;
+	}
+
+	case FCallumProtocol::TypeError:
+	{
+		TArray<ANSICHAR> Ansi;
+		Ansi.Append((const ANSICHAR*)Packet.Payload.GetData(), Packet.Payload.Num());
+		Ansi.Add('\0');
+		const FString Reason = FString(UTF8_TO_TCHAR(Ansi.GetData()));
+		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: relay error: %s"), *Reason);
+		if (L)
+		{
+			L->OnUdpFailed(Reason);
+		}
+		break;
+	}
+
+	default:
+		break;
+	}
+}
