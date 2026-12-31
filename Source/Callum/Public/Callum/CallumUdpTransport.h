@@ -61,7 +61,8 @@ public:
 	/** The server accepted our handshake and pinned this session's codec. */
 	virtual void OnUdpAcknowledged(const FString& Codec, bool bRoomSpatial) = 0;
 	/** Handshake failure or fatal relay error; the channel is done after this. */
-	virtual void OnUdpFailed(const FString& Reason) = 0;
+	/** bWasCarrying: the plane was bound and died, so a fresh token can rebuild it. */
+	virtual void OnUdpFailed(const FString& Reason, bool bWasCarrying) = 0;
 };
 
 /** Parameters for the v2 UDP handshake; the relay authenticates the token and pins the room codec here. */
@@ -117,6 +118,8 @@ private:
 	friend class FCallumUdpReceiveThread;
 
 	void HandleDatagram(const uint8* Data, int32 Len);
+	bool SendHandshake();
+	void Fail(const FString& Reason);
 
 	FSocket* Socket = nullptr;
 	TSharedPtr<FInternetAddr> RemoteAddr;
@@ -126,8 +129,13 @@ private:
 	FRunnableThread* ReceiveThread = nullptr;
 	std::atomic<bool> bRunning{ false };
 	std::atomic<bool> bBound{ false };
-	
-	float HandshakeDeadline = 0.0f;
+	std::atomic<bool> bFailed{ false };
+
+	TArray<uint8> HandshakePacket;
+	/** A double: FPlatformTime::Seconds() is far too large for a float to hold whole seconds. */
+	double HandshakeDeadline = 0.0;
+	static constexpr double HandshakeResendSeconds = 0.7;
+	static constexpr double SilenceLimitSeconds = 25.0;
 
 	alignas(64) volatile int64 RttNanos = 0;
 	alignas(64) volatile int64 BytesSent = 0;

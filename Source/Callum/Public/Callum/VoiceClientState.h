@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "VoiceClientState.generated.h"
 
 /**
  * Connection state of the VoiceClient

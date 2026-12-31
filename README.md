@@ -22,7 +22,7 @@ What this plugin actually does, as of this version:
 | Codec | UE itself for PCM16-in-v2; **libopus** (vendored, below) for Opus/FEC/DTX. |
 | Server | Callum Go relay speaking protocol v2 (`/ws` + UDP data plane). |
 
-> **Build status note:** this source was written without an Unreal toolchain on the authoring machine, so it has not been compiled here. The UE APIs used are the well-known engine ones (pattern of `Runtime/Online/Voice` and PixelStreaming's `FAudioStream`); anything version-sensitive is isolated in one file with a comment. Expect to fix nothing or one include path on first build.
+> **Build status note:** this source has never been compiled, because no Unreal toolchain was available where it was written. Expect to fix compile errors on the first build. The least certain part is audio (`Private/AudioEngine.cpp` and `EnsurePlayback()` in `Private/VoiceClient.cpp`): some of the engine headers and calls it uses, such as `AudioStreamProxy.h` and `SetStreamingSoundData`, may not exist in your engine version.
 
 ## Installation
 

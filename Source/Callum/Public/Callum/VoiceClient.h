@@ -15,7 +15,7 @@
 #include "Callum/CallumProtocol.h"
 #include "Callum/CallumOpusCodec.h"
 #include "Callum/CallumUdpTransport.h"
-#include "Callum/VoiceClient.generated.h"
+#include "VoiceClient.generated.h"
 
 /**
  * Delegate for connection established
@@ -513,8 +513,9 @@ private:
 	void SetupWebSocket();
 	void HandleWebSocketConnected();
 	void HandleWebSocketMessage(const FString& Message);
-	/** IWebSocket::OnBinaryMessage hands over the whole buffer (TArray<uint8>). */
-	void HandleWebSocketBinaryMessage(const TArray<uint8>& Data);
+	/** IWebSocket::OnBinaryMessage hands over one message in one or more fragments. */
+	void HandleWebSocketBinaryMessage(const void* Data, SIZE_T Size, bool bIsLastFragment);
+	void HandleBinaryFrame(const TArray<uint8>& Data);
 	void HandleWebSocketClosed(int32 StatusCode, const FString& Reason, bool bWasClean);
 	void HandleWebSocketError(const FString& Error);
 	void SendText(const FString& Json);
@@ -547,7 +548,7 @@ private:
 	void OnUdpSpatial(const FString& PeerId, const FString& Json);
 	void OnUdpRoundTrip(int64 RttNanos);
 	void OnUdpAcknowledged(const FString& Codec, bool bRoomSpatial);
-	void OnUdpFailed(const FString& Reason);
+	void OnUdpFailed(const FString& Reason, bool bWasCarrying);
 
 	/** Forwards FCallumUdpChannel callbacks to the owning client (rx thread). */
 	struct FUdpSink : public FCallumUdpListener
@@ -558,7 +559,7 @@ private:
 		virtual void OnUdpSpatial(const FString& PeerId, const FString& Json) override;
 		virtual void OnUdpRoundTrip(int64 RttNanos) override;
 		virtual void OnUdpAcknowledged(const FString& Codec, bool bRoomSpatial) override;
-		virtual void OnUdpFailed(const FString& Reason) override;
+		virtual void OnUdpFailed(const FString& Reason, bool bWasCarrying) override;
 	};
 	FUdpSink UdpSink;
 
@@ -591,6 +592,9 @@ private:
 
 	void Cleanup();
 	void HandleDisconnect();
+	void ReleaseWebSocket();                  // later events of this socket are ignored
+	void ResetRoom();                         // forget the room on this device, no messages, no state change
+	void ExitRoom();                          // ResetRoom, then report the room as left
 	void StopMic();
 	void SetState(EVoiceClientState NewState);
 	void RaiseError(const FString& ErrorMessage);
@@ -604,6 +608,9 @@ private:
 	std::atomic<bool> bMicEnabled{ false }; // read on the capture thread in OnAudioCaptured
 	bool bSpeakerEnabled = false;
 	int32 ReconnectAttempts = 0;
+	bool bMayReconnect = false; // from the first successful connect until Disconnect()
+	TSharedPtr<IWebSocket> RetiredWebSocket; // kept alive while its own event is on the stack
+	TArray<uint8> BinaryFragments;
 	FString PrevRoom;
 	bool bPrevMicEnabled = false;
 
@@ -678,7 +685,7 @@ private:
 	alignas(64) volatile int64 PcmPacketsLost = 0;
 
 	// Cross-thread → game-thread event queue flushed by VoiceTick.
-	TQueue<TSharedPtr<FCallumEvent>, EQueueMode::Mpmc> PendingEvents;
+	TQueue<TSharedPtr<FCallumEvent>, EQueueMode::Mpsc> PendingEvents;
 
 	// Playback graph: one stereo stream over all peer rings.
 	UPROPERTY()

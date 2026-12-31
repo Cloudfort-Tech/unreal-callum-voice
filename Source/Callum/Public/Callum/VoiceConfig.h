@@ -4,7 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Callum/VoiceClientState.h"
-#include "Callum/VoiceConfig.generated.h"
+#include "VoiceConfig.generated.h"
 
 /**
  * Which transport carries the audio data plane. One switch, three settings, spelled
@@ -52,9 +52,9 @@ struct FVoiceConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice")
 	FString PeerId;
 
-	/** Use WSS (TLS) instead of WS. Auto-detected when not set. */
+	/** Use WSS (TLS) instead of WS. The API key travels in the URL, so turn this off only for a local relay. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice")
-	bool bUseTls = false;
+	bool bUseTls = true;
 
 	/** Audio sample rate in Hz (default 48000) */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Voice")
@@ -193,7 +193,7 @@ struct FVoiceConfig
 		: Server(TEXT(""))
 		, ApiKey(TEXT(""))
 		, PeerId(TEXT(""))
-		, bUseTls(false)
+		, bUseTls(true)
 		, SampleRate(48000)
 		, bAutoReconnect(true)
 		, MaxReconnectAttempts(5)
