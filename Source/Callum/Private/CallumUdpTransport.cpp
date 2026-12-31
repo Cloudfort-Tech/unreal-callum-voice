@@ -363,6 +363,11 @@ bool FCallumUdpChannel::SendPing()
 bool FCallumUdpChannel::SendAudio(uint32 Seq, const uint8* Frame, int32 FrameLen)
 {
 	const TArray<uint8> Packet = FCallumProtocol::EncodeAudio(RoomId, PeerId, Seq, Frame, FrameLen);
+	if (Packet.Num() == 0)
+	{
+		// The frame cap refused it: reporting that as sent would hide the drop.
+		return false;
+	}
 	if (Socket && bBound.load() && RemoteAddr.IsValid())
 	{
 		int32 Sent = 0;
@@ -378,6 +383,10 @@ bool FCallumUdpChannel::SendAudio(uint32 Seq, const uint8* Frame, int32 FrameLen
 bool FCallumUdpChannel::SendSpatial(const FString& Json)
 {
 	const TArray<uint8> Packet = FCallumProtocol::EncodeSpatial(RoomId, PeerId, Json);
+	if (Packet.Num() == 0)
+	{
+		return false; // refused by the frame cap, not sent
+	}
 	if (Socket && bBound.load() && RemoteAddr.IsValid())
 	{
 		int32 Sent = 0;

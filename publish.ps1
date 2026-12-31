@@ -17,7 +17,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $SDK_DIR = $PSScriptRoot
-$PLUGIN_FILE = "$SDK_DIR\CallumVoice.uplugin"
+$PLUGIN_FILE = "$SDK_DIR\Callum.uplugin"
 
 Write-Host "============================================" -ForegroundColor Cyan
 Write-Host " Callum Voice - Unreal Engine SDK Publisher" -ForegroundColor Cyan
@@ -41,7 +41,7 @@ Write-Host "Packaging version: $Version" -ForegroundColor Green
 
 # ── Update version in .uplugin ───────────────────────────────
 if ($Version -ne $currentVersion) {
-    Write-Host "Updating version in CallumVoice.uplugin..." -ForegroundColor Yellow
+    Write-Host "Updating version in Callum.uplugin..." -ForegroundColor Yellow
     (Get-Content $PLUGIN_FILE) -replace """VersionName"": ""$currentVersion""", """VersionName"": ""$Version""" | Set-Content $PLUGIN_FILE
 }
 
@@ -50,15 +50,23 @@ Write-Host ""
 Write-Host "Validating plugin structure..." -ForegroundColor Cyan
 
 $requiredFiles = @(
-    "CallumVoice.uplugin",
-    "Source\CallumVoice\Public\VoiceClient.h",
-    "Source\CallumVoice\Public\VoiceConfig.h",
-    "Source\CallumVoice\Public\VoiceClientState.h",
-    "Source\CallumVoice\Public\AudioEngine.h",
-    "Source\CallumVoice\Private\VoiceClient.cpp",
-    "Source\CallumVoice\Private\AudioEngine.cpp",
-    "Source\CallumVoice\Private\CallumVoice.cpp",
-    "Source\CallumVoice\CallumVoice.Build.cs",
+    "Callum.uplugin",
+    "Source\Callum\Public\Callum\VoiceClient.h",
+    "Source\Callum\Public\Callum\VoiceConfig.h",
+    "Source\Callum\Public\Callum\VoiceClientState.h",
+    "Source\Callum\Public\Callum\AudioEngine.h",
+    "Source\Callum\Public\Callum\CallumProtocol.h",
+    "Source\Callum\Public\Callum\CallumOpusCodec.h",
+    "Source\Callum\Public\Callum\CallumUdpTransport.h",
+    "Source\Callum\Public\Callum\CallumAudioDsp.h",
+    "Source\Callum\Public\Callum\Callum.h",
+    "Source\Callum\Private\VoiceClient.cpp",
+    "Source\Callum\Private\AudioEngine.cpp",
+    "Source\Callum\Private\CallumProtocol.cpp",
+    "Source\Callum\Private\CallumUdpTransport.cpp",
+    "Source\Callum\Private\Tests\CallumProtocolTests.cpp",
+    "Source\Callum\Private\Callum.cpp",
+    "Source\Callum\Callum.Build.cs",
     "README.md"
 )
 
@@ -79,7 +87,7 @@ if (-not $allValid) {
 }
 
 # ── Package ──────────────────────────────────────────────────
-$zipName = "CallumVoice-$Version.zip"
+$zipName = "Callum-$Version.zip"
 $distDir = "$SDK_DIR\dist"
 if (-not (Test-Path $distDir)) {
     New-Item -ItemType Directory -Path $distDir -Force | Out-Null
@@ -93,9 +101,9 @@ if ($DryRun) {
     Write-Host ""
     Write-Host "Creating plugin archive..." -ForegroundColor Cyan
 
-    $tempDir = Join-Path $env:TEMP "CallumVoice-package"
+    $tempDir = Join-Path $env:TEMP "Callum-package"
     if (Test-Path $tempDir) { Remove-Item -Recurse -Force $tempDir }
-    $pluginDest = Join-Path $tempDir "CallumVoice"
+    $pluginDest = Join-Path $tempDir "Callum"
     New-Item -ItemType Directory -Path $pluginDest -Force | Out-Null
 
     Copy-Item -Path "$SDK_DIR\*" -Destination $pluginDest -Recurse -Exclude @("dist", "*.zip", ".git*")
@@ -117,5 +125,5 @@ if ($DryRun) {
     Write-Host "  3. Push to a Git repository" -ForegroundColor Gray
     Write-Host ""
     Write-Host "Users install by extracting to:" -ForegroundColor Yellow
-    Write-Host "  <Project>/Plugins/CallumVoice/" -ForegroundColor Gray
+    Write-Host "  <Project>/Plugins/Callum/" -ForegroundColor Gray
 }

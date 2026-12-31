@@ -188,4 +188,44 @@ bool FCallumTrimTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+/**
+ * The frame cap is sized for the codec a room falls back to, not the one it prefers:
+ * an Opus packet never exceeds 1275 bytes, while 60 ms of 48 kHz PCM is 5760. A cap
+ * sized for Opus silently drops (or, if it clamps, corrupts) every frame of a room
+ * that pinned pcm16 — the defect that made a fallback room inaudible in every SDK.
+ */
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FCallumPcmFrameCapTest, "Callum.Protocol.PCM Frames Survive The Cap And Over-Cap Is Refused",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FCallumPcmFrameCapTest::RunTest(const FString& Parameters)
+{
+	for (int32 FrameMs : { 20, 40, 60 })
+	{
+		const int32 SampleBytes = 48 * FrameMs * 2; // 48 kHz mono int16
+		TArray<uint8> Pcm;
+		Pcm.SetNumZeroed(SampleBytes);
+
+		const TArray<uint8> Packet = FCallumProtocol::EncodeAudio(
+			TEXT("room-42"), TEXT("peer-A"), 7, Pcm.GetData(), Pcm.Num());
+		TestTrue(TEXT("pcm frame encodes"), Packet.Num() > 0);
+
+		FCallumPacket Decoded;
+		TestTrue(TEXT("pcm frame decodes"), FCallumProtocol::TryDecode(Packet, Decoded));
+		TestEqual(TEXT("every sample survives plus the sequence header"),
+			Decoded.Payload.Num(), SampleBytes + FCallumProtocol::SeqHeaderBytes);
+	}
+
+	// Past the cap the answer is an empty frame, never a shortened one: half a PCM
+	// frame is not a quieter frame, it is noise at the peer and a desynchronised
+	// decoder stream for the rest of the call.
+	const int32 OverCap = FCallumProtocol::MaxPayloadBytes + 1;
+	TArray<uint8> TooBig;
+	TooBig.SetNumZeroed(OverCap);
+	TestEqual(TEXT("an over-cap payload is refused, not truncated"),
+		FCallumProtocol::EncodeAudio(TEXT("room-42"), TEXT("peer-A"), 8, TooBig.GetData(), TooBig.Num()).Num(), 0);
+	TestEqual(TEXT("a spatial payload past the cap is refused too"),
+		FCallumProtocol::Encode(FCallumProtocol::TypeSpatial, TEXT("room-42"), TEXT("peer-A"), TooBig).Num(), 0);
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

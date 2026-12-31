@@ -17,6 +17,8 @@
 #include "Callum/CallumUdpTransport.h"
 #include "VoiceClient.generated.h"
 
+class FJsonObject; // the relay's control messages are parsed in the .cpp
+
 /**
  * Delegate for connection established
  */
@@ -564,6 +566,8 @@ private:
 	FUdpSink UdpSink;
 
 	void HandlePeerAudio(const FString& PeerId, const TArray<int16>& Samples);
+	/** Register the room members the relay named in its handshake / room-switch answer. */
+	void AnnounceRoomMembers(const TSharedPtr<FJsonObject>& Json);
 	void CheckSpeaking();
 	void OnAudioCaptured(const TArray<int16>& Samples);
 

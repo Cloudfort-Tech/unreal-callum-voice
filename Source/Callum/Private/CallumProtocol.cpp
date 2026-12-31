@@ -14,8 +14,12 @@ TArray<uint8> FCallumProtocol::Encode(uint8 Type, const FString& RoomId, const F
 	}
 	if (PayloadLen > MaxPayloadBytes)
 	{
-		UE_LOG(LogCallum, Warning, TEXT("Callum v2 encode: payload of %d bytes exceeds the frame cap; clamping"), PayloadLen);
-		PayloadLen = MaxPayloadBytes;
+		// Refused, never truncated: a chopped frame is not a quieter frame, it is noise
+		// at the peer. The cap is sized for the 60 ms PCM fallback (5764 B), so reaching
+		// this means a caller ignored it. Same rule as the relay and the other SDKs.
+		UE_LOG(LogCallum, Warning, TEXT("Callum v2 encode: %d-byte payload exceeds the %d-byte cap; frame refused"),
+			PayloadLen, MaxPayloadBytes);
+		return TArray<uint8>();
 	}
 
 	const TArray<uint8> Room = ClampId(RoomId);

@@ -761,6 +761,15 @@ void UVoiceClient::HandleWebSocketMessage(const FString& Message)
 		{
 			ConfigureRoom(Codec);
 		}
+
+		AnnounceRoomMembers(JsonObj);
+
+		// The relay pushes its credential at connect, while this client has no room
+		// yet, and TryBindUdp refuses to bind without one (the room travels in the
+		// UDP handshake). This answer is the first message that arrives with both,
+		// so the fast plane is brought up here rather than in JoinRoom, where the
+		// handshake wait would stall the documented node.
+		TryBindUdp();
 	}
 	else if (Type == TEXT("udp_token"))
 	{
@@ -1166,6 +1175,64 @@ void UVoiceClient::HandlePeerAudio(const FString& PeerId, const TArray<int16>& S
 	}
 }
 
+void UVoiceClient::AnnounceRoomMembers(const TSharedPtr<FJsonObject>& Json)
+{
+	// The relay names the room's members in its handshake / room-switch answer. A
+	// peer that has not spoken yet is still in the room, and a client that lists
+	// only the streams it can hear tells the game the call never connected.
+	const TArray<TSharedPtr<FJsonValue>>* Listed = nullptr;
+	if (!Json->TryGetArrayField(TEXT("peers"), Listed) || Listed == nullptr)
+	{
+		return;
+	}
+
+	// hello_ack carries no room field, join_ack echoes it. An answer about a room
+	// this client already left must not repopulate the list.
+	FString EchoedRoom;
+	Json->TryGetStringField(TEXT("room"), EchoedRoom);
+	FString RoomNow;
+	{
+		FScopeLock Guard(&SendLock);
+		RoomNow = CurrentRoom;
+	}
+	if (RoomNow.IsEmpty() || (!EchoedRoom.IsEmpty() && EchoedRoom != RoomNow))
+	{
+		return;
+	}
+
+	for (const TSharedPtr<FJsonValue>& Value : *Listed)
+	{
+		if (!Value.IsValid() || Value->Type != EJson::String)
+		{
+			continue;
+		}
+
+		const FString PeerId = Value->AsString();
+		if (PeerId.IsEmpty() || PeerId == Config.PeerId)
+		{
+			continue;
+		}
+
+		bool bNewPeer = false;
+		{
+			FScopeLock Guard(&PeersLock);
+			if (!Peers.Contains(PeerId))
+			{
+				Peers.Add(PeerId, MakeShareable(new FPeerState(PeerId)));
+				bNewPeer = true;
+			}
+		}
+
+		if (bNewPeer)
+		{
+			TSharedPtr<FCallumEvent> Event = MakeShared<FCallumEvent>();
+			Event->Type = FCallumEvent::EType::PeerJoined;
+			Event->Text = PeerId;
+			QueueEvent(Event);
+		}
+	}
+}
+
 void UVoiceClient::HandleSpatialPayload(const FString& PeerId, const FString& Json)
 {
 	if (PeerId == Config.PeerId || Json.IsEmpty())
@@ -1277,8 +1344,11 @@ void UVoiceClient::PublishListenerPosition(float X, float Y, float Z, float Gain
 		else if (WebSocket.IsValid() && WebSocket->IsConnected())
 		{
 			const TArray<uint8> Packet = FCallumProtocol::EncodeSpatial(CurrentRoom, Config.PeerId, Json);
-			WebSocket->Send(Packet.GetData(), Packet.Num(), /*bIsBinary=*/true);
-			FPlatformAtomics::InterlockedAdd(&WsBytesOut, (int64)Packet.Num());
+			if (Packet.Num() > 0)
+			{
+				WebSocket->Send(Packet.GetData(), Packet.Num(), /*bIsBinary=*/true);
+				FPlatformAtomics::InterlockedAdd(&WsBytesOut, (int64)Packet.Num());
+			}
 		}
 	}
 }
@@ -1383,6 +1453,20 @@ void UVoiceClient::SendCaptured(const TArray<int16>& Samples)
 
 	auto SendOne = [&](uint32 Seq, const uint8* Data, int32 Len)
 	{
+		if (Len + FCallumProtocol::SeqHeaderBytes > FCallumProtocol::MaxPayloadBytes)
+		{
+			// Over-cap audio is refused before either plane is tried: Encode would drop
+			// the frame anyway, and a refused UDP send reads as "UDP is down" under
+			// ECallumTransportMode::Udp. Warned once because this repeats every frame.
+			static bool bOverCapWarned = false;
+			if (!bOverCapWarned)
+			{
+				bOverCapWarned = true;
+				UE_LOG(LogCallum, Warning, TEXT("Callum: %d-byte audio frame exceeds the %d-byte cap, frames dropped"),
+					Len + FCallumProtocol::SeqHeaderBytes, FCallumProtocol::MaxPayloadBytes);
+			}
+			return;
+		}
 		if (Udp.IsValid() && Udp->IsBound() && Udp->SendAudio(Seq, Data, Len))
 		{
 			return; // UDP data plane: the fast path the whole protocol exists for
@@ -1403,8 +1487,11 @@ void UVoiceClient::SendCaptured(const TArray<int16>& Samples)
 		if (WebSocket.IsValid() && WebSocket->IsConnected())
 		{
 			const TArray<uint8> Packet = FCallumProtocol::EncodeAudio(CurrentRoom, Config.PeerId, Seq, Data, Len);
-			WebSocket->Send(Packet.GetData(), Packet.Num(), /*bIsBinary=*/true);
-			FPlatformAtomics::InterlockedAdd(&WsBytesOut, (int64)Packet.Num());
+			if (Packet.Num() > 0)
+			{
+				WebSocket->Send(Packet.GetData(), Packet.Num(), /*bIsBinary=*/true);
+				FPlatformAtomics::InterlockedAdd(&WsBytesOut, (int64)Packet.Num());
+			}
 		}
 	};
 
