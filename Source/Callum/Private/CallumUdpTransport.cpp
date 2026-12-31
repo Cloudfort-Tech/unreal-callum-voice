@@ -4,8 +4,12 @@
 #include "Callum/Callum.h"
 
 #include "SocketSubsystem.h"
-#include "UdpSocketBuilder.h"
-#include "Interfaces/IPv4/IPv4SocketAddress.h"
+#include "Sockets.h"
+#include "IPAddress.h"
+#include "AddressInfoTypes.h"
+#include "Common/UdpSocketBuilder.h"
+#include "HAL/Runnable.h"
+#include "HAL/RunnableThread.h"
 #include "Misc/DateTime.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
@@ -68,42 +72,63 @@ public:
 		uint8 Buffer[FCallumUdpChannel::MaxDatagramBytes];
 		TSharedPtr<FInternetAddr> Source = Sockets->CreateInternetAddr();
 		double LastKeepalive = 0.0;
+		double LastHandshake = FPlatformTime::Seconds(); // Start() sent the first one
+		double LastReceived = LastHandshake;
 
-		while (Channel->bRunning.load())
+		while (Channel->bRunning.load() && !Channel->bFailed.load())
 		{
-			int32 BytesRead = 0;
-			bool bTimedOut = false;
-			const bool bOk = Channel->Socket->RecvFrom(Buffer, sizeof(Buffer), BytesRead, *Source, 100, &bTimedOut);
-
-			if (bOk && BytesRead > 0)
+			if (Channel->Socket->Wait(ESocketWaitConditions::WaitForRead, FTimespan::FromMilliseconds(100)))
 			{
-				Channel->HandleDatagram(Buffer, BytesRead);
-			}
-			else if (!bOk && !bTimedOut)
-			{
-				// A closed socket (Stop() from the game thread) surfaces here.
-				break;
-			}
-
-			if (bTimedOut || BytesRead == 0)
-			{
-				const double Now = FPlatformTime::Seconds();
-				if (!Channel->bBound.load() && Now > Channel->HandshakeDeadline)
+				int32 BytesRead = 0;
+				if (Channel->Socket->RecvFrom(Buffer, sizeof(Buffer), BytesRead, *Source))
 				{
-					if (FCallumUdpListener* L = Channel->Listener)
+					if (BytesRead > 0)
 					{
-						L->OnUdpFailed(TEXT("udp handshake timed out; the relay never acknowledged the token"));
+						LastReceived = FPlatformTime::Seconds();
+						Channel->HandleDatagram(Buffer, BytesRead);
 					}
-					return 0;
 				}
-
-				// The relay expires idle UDP sessions at 30 s; a 10 s keepalive doubles
-				// as the latency probe, matching the Java channel's cadence (UdpDataChannel.java).
-				if (Channel->bBound.load() && Now - LastKeepalive > 10.0)
+				else if (Channel->bRunning.load())
 				{
-					LastKeepalive = Now;
-					Channel->SendPing();
+					// Windows reports an ICMP answer to an earlier send as a reset here;
+					// the socket is fine. Anything else ends the channel.
+					const ESocketErrors Err = Sockets->GetLastErrorCode();
+					if (Err != SE_NO_ERROR && Err != SE_EWOULDBLOCK && Err != SE_EINTR && Err != SE_ECONNRESET)
+					{
+						Channel->Fail(TEXT("udp receive failed"));
+					}
 				}
+			}
+
+			const double Now = FPlatformTime::Seconds();
+			if (!Channel->bBound.load())
+			{
+				if (Now > Channel->HandshakeDeadline)
+				{
+					Channel->Fail(TEXT("udp handshake timed out; the relay never acknowledged the token"));
+				}
+				else if (Now - LastHandshake > FCallumUdpChannel::HandshakeResendSeconds)
+				{
+					// A single datagram can be lost, so it is repeated until it is answered.
+					LastHandshake = Now;
+					Channel->SendHandshake();
+				}
+				continue;
+			}
+
+			// Every ping is answered; this long without any datagram means the path is gone.
+			if (Now - LastReceived > FCallumUdpChannel::SilenceLimitSeconds)
+			{
+				Channel->Fail(TEXT("udp went silent"));
+				continue;
+			}
+
+			// The relay expires idle UDP sessions at 30 s; a 10 s keepalive doubles
+			// as the latency probe, matching the Java channel's cadence (UdpDataChannel.java).
+			if (Now - LastKeepalive > 10.0)
+			{
+				LastKeepalive = Now;
+				Channel->SendPing();
 			}
 		}
 		return 0;
@@ -136,16 +161,15 @@ static TSharedPtr<FInternetAddr> ResolveEndpoint(const FString& Host, int32 Port
 	Addr->SetIp(*Host, bValid);
 	if (!bValid)
 	{
-		// Not a literal IPv4: resolve the A record, the same way the Go relay's
-		// clients do. GetHostByName returns 0.0.0.0 on failure. UTF-8, not
-		// TCHAR_TO_ANSI: an idn-style host must not be lossy-folded.
-		const FTCHARToUTF8 HostUtf8(*Host);
-		Addr = Sockets->GetHostByName(HostUtf8.GetData());
-		if (!Addr.IsValid() || Addr->ToString(true).StartsWith(TEXT("0.0.0.0")))
+		// Not a literal IPv4: resolve the A record, the same way the Go relay's clients do.
+		const FAddressInfoResult Found = Sockets->GetAddressInfo(*Host, nullptr,
+			EAddressInfoFlags::Default, FNetworkProtocolTypes::IPv4);
+		if (Found.ReturnCode != SE_NO_ERROR || Found.Results.Num() == 0)
 		{
 			OutError = FString::Printf(TEXT("dns: no A record for %s"), *Host);
 			return nullptr;
 		}
+		Addr = Found.Results[0].Address;
 	}
 	Addr->SetPort(Port);
 	return Addr;
@@ -155,6 +179,7 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 	float HandshakeTimeoutSeconds, FCallumUdpListener* InListener)
 {
 	Stop();
+	bFailed = false;
 	Listener = InListener;
 	RoomId = Handshake.RoomId;
 	PeerId = Handshake.PeerId;
@@ -169,7 +194,7 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: %s"), *Unresolved);
 		if (Listener)
 		{
-			Listener->OnUdpFailed(Unresolved);
+			Listener->OnUdpFailed(Unresolved, false);
 		}
 		return false;
 	}
@@ -181,7 +206,7 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: %s"), *Error);
 		if (Listener)
 		{
-			Listener->OnUdpFailed(Error);
+			Listener->OnUdpFailed(Error, false);
 		}
 		return false;
 	}
@@ -198,7 +223,7 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: %s"), *Error);
 		if (Listener)
 		{
-			Listener->OnUdpFailed(Error);
+			Listener->OnUdpFailed(Error, false);
 		}
 		return false;
 	}
@@ -221,8 +246,8 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 	TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Json);
 	FJsonSerializer::Serialize(Root, Writer);
 
-	const TArray<uint8> Packet = FCallumProtocol::EncodeHandshake(RoomId, PeerId, Json);
-	if (!Socket->SendTo(Packet.GetData(), Packet.Num(), *RemoteAddr))
+	HandshakePacket = FCallumProtocol::EncodeHandshake(RoomId, PeerId, Json);
+	if (!SendHandshake())
 	{
 		const int32 Err = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM) ?
 			ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM)->GetLastSocketError() : 0;
@@ -232,13 +257,11 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 		Socket = nullptr;
 		if (Listener)
 		{
-			Listener->OnUdpFailed(Error);
+			Listener->OnUdpFailed(Error, false);
 		}
 		return false;
 	}
-	FPlatformAtomics::InterlockedAdd(&BytesSent, (int64)Packet.Num());
-
-	HandshakeDeadline = (float)(FPlatformTime::Seconds() + FMath::Max(1.0, (double)HandshakeTimeoutSeconds));
+	HandshakeDeadline = FPlatformTime::Seconds() + FMath::Max(1.0, (double)HandshakeTimeoutSeconds);
 	bRunning = true;
 	ReceiveThread = FRunnableThread::Create(new FCallumUdpReceiveThread(this), TEXT("CallumUdpRx"), 128 * 1024, TPri_Normal);
 	if (!ReceiveThread)
@@ -249,7 +272,7 @@ bool FCallumUdpChannel::Start(const FString& Host, int32 Port, const FCallumUdpH
 		Socket = nullptr;
 		if (Listener)
 		{
-			Listener->OnUdpFailed(Error);
+			Listener->OnUdpFailed(Error, false);
 		}
 		return false;
 	}
@@ -289,6 +312,32 @@ void FCallumUdpChannel::Stop()
 	}
 	bBound = false;
 	Listener = nullptr;
+}
+
+bool FCallumUdpChannel::SendHandshake()
+{
+	int32 Sent = 0;
+	if (Socket && RemoteAddr.IsValid()
+		&& Socket->SendTo(HandshakePacket.GetData(), HandshakePacket.Num(), Sent, *RemoteAddr))
+	{
+		FPlatformAtomics::InterlockedAdd(&BytesSent, (int64)Sent);
+		return true;
+	}
+	return false;
+}
+
+void FCallumUdpChannel::Fail(const FString& Reason)
+{
+	const bool bWasCarrying = bBound.exchange(false);
+	// One failure is one report, and a channel closed on purpose has not failed.
+	if (bFailed.exchange(true) || !bRunning.load())
+	{
+		return;
+	}
+	if (FCallumUdpListener* L = Listener)
+	{
+		L->OnUdpFailed(Reason, bWasCarrying);
+	}
 }
 
 bool FCallumUdpChannel::SendPing()
@@ -430,7 +479,7 @@ void FCallumUdpChannel::HandleDatagram(const uint8* Data, int32 Len)
 		if (ClientTs > 0)
 		{
 			const int64 Rtt = FCallumProtocol::UnixTimeNanos() - ClientTs;
-			FPlatformAtomics::AtomicSet(&RttNanos, Rtt);
+			FPlatformAtomics::AtomicStore(&RttNanos, Rtt);
 			if (L)
 			{
 				L->OnUdpRoundTrip(Rtt);
@@ -446,10 +495,9 @@ void FCallumUdpChannel::HandleDatagram(const uint8* Data, int32 Len)
 		Ansi.Add('\0');
 		const FString Reason = FString(UTF8_TO_TCHAR(Ansi.GetData()));
 		UE_LOG(LogCallum, Warning, TEXT("Callum UDP: relay error: %s"), *Reason);
-		if (L)
-		{
-			L->OnUdpFailed(Reason);
-		}
+		// After the handshake this means the relay no longer knows the session:
+		// nothing sent here is heard any more.
+		Fail(Reason.IsEmpty() ? FString(TEXT("server rejected the udp session")) : Reason);
 		break;
 	}
 

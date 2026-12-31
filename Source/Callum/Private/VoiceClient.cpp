@@ -32,6 +32,8 @@ struct FCallumEvent
 		CodecConfigured,
 		Degraded,
 		Transport,
+		/** A bound UDP plane died: ask the relay for a token to rebuild it. */
+		UdpLost,
 		/** ECallumTransportMode::Udp plane down: an error, not a degradation note. */
 		Error,
 	};
@@ -242,6 +244,12 @@ void UVoiceClient::Connect()
 		return;
 	}
 
+	StopCallumTicker(ReconnectTickerHandle);
+	if (State == EVoiceClientState::Disconnected)
+	{
+		ReconnectAttempts = 0;
+		bMayReconnect = false;
+	}
 	SetState(EVoiceClientState::Connecting);
 
 	FString Scheme = Config.bUseTls ? TEXT("wss") : TEXT("ws");
@@ -280,7 +288,9 @@ void UVoiceClient::Connect()
 
 void UVoiceClient::Disconnect()
 {
-	Config.bAutoReconnect = false;
+	bMayReconnect = false;
+	PrevRoom.Empty();
+	bPrevMicEnabled = false;
 	Cleanup();
 	SetState(EVoiceClientState::Disconnected);
 	OnDisconnected.Broadcast();
@@ -299,6 +309,10 @@ void UVoiceClient::JoinRoom(const FString& RoomId)
 			UE_LOG(LogCallum, Error, TEXT("JoinRoom before Initialize(): call Initialize first"));
 			return;
 		}
+		if (PrevRoom != RoomId)
+		{
+			bPrevMicEnabled = false;
+		}
 		PrevRoom = RoomId;
 		if (State == EVoiceClientState::Disconnected)
 		{
@@ -309,7 +323,8 @@ void UVoiceClient::JoinRoom(const FString& RoomId)
 
 	if (!CurrentRoom.IsEmpty())
 	{
-		LeaveRoom();
+		// The join itself moves this peer on the relay, so no separate leave is sent.
+		ExitRoom();
 	}
 
 	{
@@ -363,14 +378,13 @@ void UVoiceClient::JoinRoom(const FString& RoomId)
 
 void UVoiceClient::LeaveRoom()
 {
+	// Also when a reconnect is pending: the player left, so do not go back.
+	PrevRoom.Empty();
+	bPrevMicEnabled = false;
 	if (CurrentRoom.IsEmpty())
 	{
 		return;
 	}
-
-	StopMic();
-
-	FString Room = CurrentRoom;
 
 	if (Config.bUseProtocolV2)
 	{
@@ -378,7 +392,20 @@ void UVoiceClient::LeaveRoom()
 		LeaveObj->SetStringField(TEXT("type"), TEXT("leave"));
 		SendText(SerializeJsonObject(LeaveObj.ToSharedRef()));
 	}
+	ExitRoom();
+}
 
+void UVoiceClient::ExitRoom()
+{
+	const FString Room = CurrentRoom;
+	ResetRoom();
+	SetState(EVoiceClientState::Connected);
+	OnRoomLeft.Broadcast(Room);
+}
+
+void UVoiceClient::ResetRoom()
+{
+	StopMic();
 	CloseUdp(true);
 	StopPlaybackGraph();
 
@@ -418,9 +445,6 @@ void UVoiceClient::LeaveRoom()
 		Audio->ClearPeers();
 		Audio->StopPlayback();
 	}
-
-	SetState(EVoiceClientState::Connected);
-	OnRoomLeft.Broadcast(Room);
 }
 
 void UVoiceClient::EnableMic()
@@ -471,6 +495,7 @@ void UVoiceClient::EnableMic()
 
 void UVoiceClient::DisableMic()
 {
+	bPrevMicEnabled = false;
 	if (!bMicEnabled)
 	{
 		return;
@@ -579,7 +604,9 @@ TArray<FString> UVoiceClient::GetPeers() const
 
 void UVoiceClient::Dispose()
 {
-	Config.bAutoReconnect = false;
+	bMayReconnect = false;
+	PrevRoom.Empty();
+	bPrevMicEnabled = false;
 	Cleanup();
 
 	if (Audio.IsValid())
@@ -650,6 +677,7 @@ void UVoiceClient::HandleWebSocketConnected()
 {
 	SetState(EVoiceClientState::Connected);
 	ReconnectAttempts = 0;
+	bMayReconnect = true;
 	OnConnected.Broadcast();
 
 	if (Config.bUseProtocolV2)
@@ -752,7 +780,7 @@ void UVoiceClient::HandleWebSocketMessage(const FString& Message)
 		if (!(Udp.IsValid() && Udp->IsBound()) && PingSentMonoNs > 0)
 		{
 			const int64 Rtt = MonotonicNanos() - PingSentMonoNs;
-			FPlatformAtomics::AtomicSet(&LatencyNanos, Rtt);
+			FPlatformAtomics::AtomicStore(&LatencyNanos, Rtt);
 			TSharedPtr<FCallumEvent> Event = MakeShared<FCallumEvent>();
 			Event->Type = FCallumEvent::EType::Latency;
 			Event->Value = (int32)(Rtt / 1000);
@@ -763,11 +791,39 @@ void UVoiceClient::HandleWebSocketMessage(const FString& Message)
 	{
 		FString Reason;
 		JsonObj->TryGetStringField(TEXT("error"), Reason);
+
+		FString Request;
+		JsonObj->TryGetStringField(TEXT("request"), Request);
+		if (Request == TEXT("join"))
+		{
+			// The relay refused a join (room full, room limit of the plan). The client is
+			// already "in" that room locally, so undo it instead of leaving it silent.
+			FString Room;
+			JsonObj->TryGetStringField(TEXT("room"), Room);
+			if (!Room.IsEmpty() && Room == CurrentRoom)
+			{
+				ExitRoom();
+			}
+			RaiseError(FString::Printf(TEXT("Could not join room '%s': %s"), *Room, *Reason));
+			return;
+		}
 		RaiseError(Reason.IsEmpty() ? TEXT("server error") : Reason);
 	}
 }
 
-void UVoiceClient::HandleWebSocketBinaryMessage(const TArray<uint8>& Data)
+void UVoiceClient::HandleWebSocketBinaryMessage(const void* Data, SIZE_T Size, bool bIsLastFragment)
+{
+	BinaryFragments.Append(static_cast<const uint8*>(Data), (int32)Size);
+	if (!bIsLastFragment)
+	{
+		return;
+	}
+	const TArray<uint8> Frame = MoveTemp(BinaryFragments);
+	BinaryFragments.Reset();
+	HandleBinaryFrame(Frame);
+}
+
+void UVoiceClient::HandleBinaryFrame(const TArray<uint8>& Data)
 {
 	const int32 Size = Data.Num();
 	if (Size <= 0)
@@ -888,8 +944,8 @@ void UVoiceClient::HandleWebSocketClosed(int32 StatusCode, const FString& Reason
 {
 	if (StatusCode == 1008 || StatusCode == 4001)
 	{
+		bMayReconnect = false; // trying the same key again cannot help
 		OnAuthFailed.Broadcast(Reason);
-		Config.bAutoReconnect = false;
 	}
 
 	HandleDisconnect();
@@ -898,30 +954,53 @@ void UVoiceClient::HandleWebSocketClosed(int32 StatusCode, const FString& Reason
 void UVoiceClient::HandleWebSocketError(const FString& Error)
 {
 	RaiseError(Error);
+	if (State != EVoiceClientState::Connecting)
+	{
+		return; // an open socket reports its end through OnClosed
+	}
+
+	// The upgrade failed, and no OnClosed follows. libwebsockets reports a refused key in words.
+	if (Error.Contains(TEXT("401")) || Error.Contains(TEXT("403")) || Error.Contains(TEXT("unauthorized")))
+	{
+		bMayReconnect = false;
+		OnAuthFailed.Broadcast(Error);
+	}
+	HandleDisconnect();
+}
+
+void UVoiceClient::ReleaseWebSocket()
+{
+	if (!WebSocket.IsValid())
+	{
+		return;
+	}
+	WebSocket->OnConnected().RemoveAll(this);
+	WebSocket->OnMessage().RemoveAll(this);
+	WebSocket->OnBinaryMessage().RemoveAll(this);
+	WebSocket->OnConnectionError().RemoveAll(this);
+	WebSocket->OnClosed().RemoveAll(this);
+	RetiredWebSocket = WebSocket;
+	WebSocket.Reset();
+	BinaryFragments.Reset();
 }
 
 void UVoiceClient::HandleDisconnect()
 {
-	// The old code called this without ever declaring it — it is the reconnect
-	// path the config promised since the first commit.
-	CloseUdp(true);
-
+	if (State == EVoiceClientState::Connected || State == EVoiceClientState::InRoom)
 	{
-		FScopeLock Guard(&SendLock);
-		bChannelActive = false;
-		RoomCodec.Empty();
+		// A failed attempt lands here again and must keep what was saved the first time.
+		PrevRoom = CurrentRoom;
+		bPrevMicEnabled = bMicEnabled.load();
 	}
-
+	ResetRoom();
 	StopCallumTicker(PingTickerHandle);
-	WebSocket = nullptr;
+	ReleaseWebSocket();
 
-	if (Config.bAutoReconnect)
+	if (bMayReconnect && Config.bAutoReconnect)
 	{
 		if (ReconnectAttempts < Config.MaxReconnectAttempts)
 		{
 			++ReconnectAttempts;
-			PrevRoom = CurrentRoom;
-			bPrevMicEnabled = bMicEnabled.load();
 			SetState(EVoiceClientState::Reconnecting);
 			OnReconnecting.Broadcast(ReconnectAttempts);
 
@@ -932,10 +1011,8 @@ void UVoiceClient::HandleDisconnect()
 		}
 	}
 
-	{
-		FScopeLock Guard(&SendLock);
-		CurrentRoom.Empty();
-	}
+	PrevRoom.Empty();
+	bPrevMicEnabled = false;
 	SetState(EVoiceClientState::Disconnected);
 	OnDisconnected.Broadcast();
 }
@@ -1200,7 +1277,7 @@ void UVoiceClient::PublishListenerPosition(float X, float Y, float Z, float Gain
 		else if (WebSocket.IsValid() && WebSocket->IsConnected())
 		{
 			const TArray<uint8> Packet = FCallumProtocol::EncodeSpatial(CurrentRoom, Config.PeerId, Json);
-			WebSocket->Send(Packet);
+			WebSocket->Send(Packet.GetData(), Packet.Num(), /*bIsBinary=*/true);
 			FPlatformAtomics::InterlockedAdd(&WsBytesOut, (int64)Packet.Num());
 		}
 	}
@@ -1255,7 +1332,7 @@ void UVoiceClient::OnAudioCaptured(const TArray<int16>& Samples)
 	TArray<uint8> Bytes;
 	Bytes.SetNum(Samples.Num() * 2);
 	FMemory::Memcpy(Bytes.GetData(), Samples.GetData(), Bytes.Num());
-	WebSocket->Send(Bytes);
+	WebSocket->Send(Bytes.GetData(), Bytes.Num(), /*bIsBinary=*/true);
 	FPlatformAtomics::InterlockedAdd(&WsBytesOut, (int64)Bytes.Num());
 }
 
@@ -1326,7 +1403,7 @@ void UVoiceClient::SendCaptured(const TArray<int16>& Samples)
 		if (WebSocket.IsValid() && WebSocket->IsConnected())
 		{
 			const TArray<uint8> Packet = FCallumProtocol::EncodeAudio(CurrentRoom, Config.PeerId, Seq, Data, Len);
-			WebSocket->Send(Packet);
+			WebSocket->Send(Packet.GetData(), Packet.Num(), /*bIsBinary=*/true);
 			FPlatformAtomics::InterlockedAdd(&WsBytesOut, (int64)Packet.Num());
 		}
 	};
@@ -1510,7 +1587,7 @@ void UVoiceClient::OnUdpSpatial(const FString& PeerId, const FString& Json)
 
 void UVoiceClient::OnUdpRoundTrip(int64 RttNanos)
 {
-	FPlatformAtomics::AtomicSet(&LatencyNanos, RttNanos);
+	FPlatformAtomics::AtomicStore(&LatencyNanos, RttNanos);
 	TSharedPtr<FCallumEvent> Event = MakeShared<FCallumEvent>();
 	Event->Type = FCallumEvent::EType::Latency;
 	Event->Value = (int32)(RttNanos / 1000);
@@ -1527,9 +1604,17 @@ void UVoiceClient::OnUdpAcknowledged(const FString& Codec, bool bRoomSpatial)
 	ConfigureRoom(Codec);
 }
 
-void UVoiceClient::OnUdpFailed(const FString& Reason)
+void UVoiceClient::OnUdpFailed(const FString& Reason, bool bWasCarrying)
 {
 	// Runs on the UDP rx thread; everything below is queued, nothing broadcasts here.
+	if (bWasCarrying)
+	{
+		// It was working and died (network change): ask for one fresh attempt. If that
+		// fails too, the relay's next renewed token tries again.
+		TSharedPtr<FCallumEvent> Lost = MakeShared<FCallumEvent>();
+		Lost->Type = FCallumEvent::EType::UdpLost;
+		QueueEvent(Lost);
+	}
 	if (CallumTransport::RequiresUdp(ActiveTransportMode.load(), Config.bEnableUdp))
 	{
 		// Required plane: an error, and deliberately no "websocket" transport event —
@@ -1573,9 +1658,9 @@ void UVoiceClient::FUdpSink::OnUdpAcknowledged(const FString& Codec, bool bRoomS
 	if (Owner) Owner->OnUdpAcknowledged(Codec, bRoomSpatial);
 }
 
-void UVoiceClient::FUdpSink::OnUdpFailed(const FString& Reason)
+void UVoiceClient::FUdpSink::OnUdpFailed(const FString& Reason, bool bWasCarrying)
 {
-	if (Owner) Owner->OnUdpFailed(Reason);
+	if (Owner) Owner->OnUdpFailed(Reason, bWasCarrying);
 }
 
 // ── tickers ──────────────────────────────────────────────────────────────────
@@ -1717,6 +1802,13 @@ void UVoiceClient::FlushPendingEvents()
 				TransportName = Event->Text;
 				UE_LOG(LogCallum, Log, TEXT("Callum transport: %s"), *TransportName);
 				OnTransportChanged.Broadcast(TransportName);
+			}
+			break;
+
+		case FCallumEvent::EType::UdpLost:
+			if (State == EVoiceClientState::InRoom)
+			{
+				RequestUdpChannel();
 			}
 			break;
 
@@ -1974,7 +2066,7 @@ void UVoiceClient::Cleanup()
 	PingSentMonoNs = 0;
 	LastStatsSentMonoNs = 0;
 	bStatsPending = false;
-	PendingEvents.Flush();
+	PendingEvents.Empty();
 
 	if (Audio.IsValid())
 	{
@@ -1991,8 +2083,9 @@ void UVoiceClient::Cleanup()
 
 	if (WebSocket.IsValid())
 	{
-		WebSocket->Close();
-		WebSocket = nullptr;
+		TSharedPtr<IWebSocket> Closing = WebSocket;
+		ReleaseWebSocket();
+		Closing->Close();
 	}
 
 	{
